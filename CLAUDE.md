@@ -24,6 +24,32 @@ Local URLs: `/` dashboard, `/docs` Swagger, `/health` health check.
 - `security-hygiene.yml` fails if any `.env`, `*.db`, `*.sqlite`, `*.bak`, or `.DS_Store` is git-tracked. Never commit `database/portfolio.db`.
 - `pip-audit` on `requirements.txt`; CodeQL `security-extended`; dependency-review fails on moderate+.
 
+### Targeted dependency updates
+
+An input-only dependency PR leaves the desktop locks stale. Update all three
+locks with `uv==0.11.30`; do not hand-edit hashes. The normal lock script uses
+`--upgrade`, which also refreshes unrelated packages. For a single-package repair,
+change its input pin, then seed version preferences without reusing hashes:
+
+```bash
+FOLIO_LOCK_OUTPUT="$(mktemp -d)"
+for lock in requirements-desktop-macos.lock requirements-release-test-linux.lock requirements-desktop-windows.lock; do
+  sed -n '/^[[:alnum:]][[:alnum:]_.-]*==/ { s/ \\$//; p; }' "$lock" > "$FOLIO_LOCK_OUTPUT/$lock"
+done
+export UV_CUSTOM_COMPILE_COMMAND="scripts/lock_desktop_dependencies.sh"
+uv pip compile requirements.txt requirements-desktop.txt --python-version 3.12 --python-platform aarch64-apple-darwin --upgrade-package soupsieve --generate-hashes --output-file "$FOLIO_LOCK_OUTPUT/requirements-desktop-macos.lock"
+uv pip compile requirements.txt requirements-release-test.txt --python-version 3.12 --python-platform x86_64-manylinux_2_17 --upgrade-package soupsieve --generate-hashes --output-file "$FOLIO_LOCK_OUTPUT/requirements-release-test-linux.lock"
+uv pip compile requirements.txt requirements-desktop.txt requirements-release-test.txt --python-version 3.12 --python-platform x86_64-pc-windows-msvc --upgrade-package soupsieve --generate-hashes --output-file "$FOLIO_LOCK_OUTPUT/requirements-desktop-windows.lock"
+```
+
+Replace `soupsieve` with the reviewed package. Review the three generated diffs
+before copying them back; unrelated version changes require investigation. Then
+run `scripts/lock_desktop_dependencies.sh --check`, all four CI audit commands,
+the Python 3.11/3.12 and Node suites, and full Pylint. The supported source minimum
+remains Python 3.11.5. A targeted refresh is a repair procedure; it does not prevent
+future input-only bot PRs. Revert a rejected dependency input and its three locks
+together, retaining independent test repairs and accurate delivery history.
+
 ## Architecture
 
 ```
