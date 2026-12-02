@@ -174,7 +174,8 @@ def test_get_yield_curve_degrades_honestly_when_offline(monkeypatch):
     assert curve["curve_state"] == "unknown"
     assert curve["inverted"] is None
     assert curve["spread_2s10s"] is None
-    assert curve["tenors"] == {}
+    assert isinstance(curve["tenors"], dict)
+    assert not curve["tenors"]
 
 
 def test_get_yield_curve_flags_inversion(monkeypatch):
