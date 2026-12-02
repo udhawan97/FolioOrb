@@ -4,7 +4,7 @@ Prepared October 20, 2026, America/Chicago. Planning baseline: `224fdac37b7860ce
 
 Advance FolioOrb through six bounded phases: compatibility, import preview, import confirmation, data-quality explanations, review comparison, and recovery acceptance. Scheduled runs should finish one useful slice at a time, preserve financial records, and leave reproducible evidence for the next run.
 
-This is the canonical implementation queue for this initiative. Existing shipped plans remain design history. Phase 1 source integration and acceptance-bound publication controls landed in PR 99. Phase 2 source landed in [PR111](https://github.com/udhawan97/FolioOrb/pull/111). Phase 3 confirmation/reconciliation and Phase 4 incomplete-data explanations are source merged. Phase 5A comparison is the current bounded slice; Phase 5B UI and Phase 6 native acceptance remain pending. See the exact integration and transport receipts below. This queue alone does not authorize a release. CAPO retains its existing repository-selection priorities and release authority, subject to all gates below.
+This is the canonical implementation queue for this initiative. Existing shipped plans remain design history. Phase 1 source integration and acceptance-bound publication controls landed in PR 99. Phase 2 source landed in [PR111](https://github.com/udhawan97/FolioOrb/pull/111). Phase 3 confirmation/reconciliation and Phase 4 incomplete-data explanations are source merged. Phase 5A comparison is source merged through [PR124](https://github.com/udhawan97/FolioOrb/pull/124). Phase 5B UI is the next product slice, after higher-priority repairs; Phase 6 native acceptance remains pending. See the exact integration and transport receipts below. This queue alone does not authorize a release. CAPO retains its existing repository-selection priorities and release authority, subject to all gates below.
 
 ## Planning baseline evidence
 
@@ -180,7 +180,7 @@ Update in place; use one row per bounded slice. Qualify recurring acceptance sli
 | 2 | Source merged and Pages verified | 1A disposition satisfied | Preserve native/publication gates |
 | 3 | Source merged; Pages verified | 2 source integration satisfied | Preserve native/publication gates |
 | 4 | Source merged (PR114) | 3 | Preserve native/publication gates |
-| 5A | Implemented; delivery tracked in [PR124](https://github.com/udhawan97/FolioOrb/pull/124) | 4 source integration verified | Start5B after verifying PR124 merge and its final evidence |
+| 5A | Source merged at `198e68fe8d542e459ccdd948bbf7d9a9a1f57513` ([PR124](https://github.com/udhawan97/FolioOrb/pull/124)) | 4 source integration verified | Preserve its pure comparison contract; continue5B |
 | 5B | Planned | 5A | Add bounded accessible comparison UI |
 | 6A | Planned | Selected completed feature slice | Rehearse complete disposable-profile journey |
 | 6B | Planned | 6A and exact platform artifacts | Verify native acceptance and publication gates |
@@ -397,3 +397,48 @@ had four roles; final confirmation and fresh-head checks remain required before
 integration. Exact final delivery is recorded in [PR124](https://github.com/udhawan97/FolioOrb/pull/124)
 and synchronized to the original canonical ledger. Phase5B and native/release
 acceptance remain separate pending work.
+
+
+## Dependency recovery checkpoint — December 2, 2026
+
+Owner: CAPO in the existing weekly chat. Base main
+`0f03a9b996ff4b83786c266572b98db0ac28d9f9` contains Phase5A's verified
+merge `198e68fe8d542e459ccdd948bbf7d9a9a1f57513` and the pytest repair in
+[PR116](https://github.com/udhawan97/FolioOrb/pull/116). Do not repeat those deliveries.
+
+The existing [PR127](https://github.com/udhawan97/FolioOrb/pull/127) requested
+Soup Sieve4.1.3 but left three platform locks at4.0. The repository lock check
+reproduced that failure. A broad refresh would also update unrelated packages.
+The targeted procedure in `CLAUDE.md` seeds version preferences, fetches hashes
+afresh, and changes only the reviewed package. This makes repair reproducible;
+input-only bot PRs can still recur.
+
+Current Pylint4.1.5 also reproduced C1803 on the empty Treasury-curve assertion
+on both Python3.11.5 and3.12.10. The repair keeps the dictionary-type and emptiness
+contract without disabling a check. Its focused tests and full Pylint matrix passed.
+Soup Sieve4.1.4, released December1, fixes document-cache retention and
+selector matching; the candidate includes that version and its three generated locks.
+No Python minimum, application version, workflow, data schema or financial behavior
+changes are included. Both plan-council rounds had four independent reviewers;
+reviewed plan digest `d364498e66eb2c2030a328656005ed8b048e57201b8f61fb1d033b53468e22ff`.
+Local candidate validation: 2,320 Python tests passed with 60 skipped
+on each supported interpreter; 188 Node tests passed. Compile/import, full Pylint,
+lock reproduction and the documented targeted recipe passed. Three platform audits
+found no known vulnerabilities. The normal local source audit hit the previously
+recorded managed-Python ensurepip SIGABRT; a fresh uv-resolved Linux source audit
+is recorded separately, and the normal hosted source audit is required before merge.
+Final implementation councils, hosted checks and platform builds remain pending
+at this checkpoint; final delivery evidence will be recorded in PR127.
+
+Latest verified stable release: v5.16.1. Main/tag pushes only stage candidates.
+Source integration does not satisfy native macOS/Windows install, startup, update,
+rollback, data-preservation or accessibility acceptance. Intended publication still
+requires acceptance of that publication run's exact bytes and protected owner review.
+Agents must never approve that environment.
+
+Next product action after this dependency repair: Phase5B's bounded accessible
+file-picker comparison view, with its own fresh plan council and fictional bundles
+in actual Safari. No automatic import, saved file history, provider calls or AI uploads.
+Rollback a rejected dependency input and its three locks together through a reviewed
+PR; retain the independent lint repair and accurate Phase5A history, appending the
+rollback evidence. Current results and integration state belong in PR127.
