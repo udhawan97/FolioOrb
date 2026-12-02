@@ -416,12 +416,12 @@ input-only bot PRs can still recur.
 Current Pylint4.1.5 also reproduced C1803 on the empty Treasury-curve assertion
 on both Python3.11.5 and3.12.10. The repair keeps the dictionary-type and emptiness
 contract without disabling a check. Its focused tests and full Pylint matrix passed.
-Soup Sieve4.1.4, released December1, adds upstream document-cache retention and
-selector fixes; the candidate includes that version and its three generated locks.
+Soup Sieve4.1.4, released December1, fixes document-cache retention and
+selector matching; the candidate includes that version and its three generated locks.
 No Python minimum, application version, workflow, data schema or financial behavior
 changes are included. Both plan-council rounds had four independent reviewers;
 reviewed plan digest `d364498e66eb2c2030a328656005ed8b048e57201b8f61fb1d033b53468e22ff`.
-Local candidate validation: 2,320 Python tests passed with 60 platform-specific skips
+Local candidate validation: 2,320 Python tests passed with 60 skipped
 on each supported interpreter; 188 Node tests passed. Compile/import, full Pylint,
 lock reproduction and the documented targeted recipe passed. Three platform audits
 found no known vulnerabilities. The normal local source audit hit the previously
