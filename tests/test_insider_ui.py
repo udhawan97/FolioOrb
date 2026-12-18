@@ -88,11 +88,6 @@ def test_empty_state_is_calm_not_an_error():
     assert "data_quality" in render
 
 
-def test_links_are_guarded_to_sec_gov():
-    render = _render()
-    assert "sec.gov" in render
-
-
 def test_render_escapes_untrusted_text():
     # Owner names and roles come from filings — escape them.
     render = _render()

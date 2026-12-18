@@ -217,6 +217,60 @@ test("allocation chart and table clear foreign values and stale selected focus",
     assert.doesNotMatch(rows[0].innerHTML, /10000|GBp/);
 });
 
+// Exercise both link decisions in the actual renderers. A source comment can
+// mention the right host even when the rendered row links somewhere else.
+function secRows() {
+    const core = {};
+    vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, "../../static/js/core.js"), "utf8")
+        + "\nglobalThis.escaping = { escapeHtml };", core);
+    const wrap = { hidden: true };
+    const body = {};
+    const elements = { "filings-wrap": wrap, "filings-body": body };
+    const { renderInsiderActivity, _newsRenderFilings } = loadFunctions(
+        ["renderInsiderActivity", "_newsRenderFilings"], {
+            document: { getElementById: id => elements[id] },
+            escapeHtml: core.escaping.escapeHtml, isFiniteNumber: Number.isFinite,
+        });
+    const label = "Example <Co> & Co";
+    return {
+        insider(url) {
+            const section = {};
+            renderInsiderActivity(section, { transactions: [{ owner: label, url }] });
+            return section.innerHTML;
+        },
+        filing(url) {
+            wrap.hidden = true;
+            body.innerHTML = "";
+            _newsRenderFilings({ holdings: [{ is_filer: true, filings: [{ label, url }] }] });
+            assert.equal(wrap.hidden, false);
+            return body.innerHTML;
+        },
+    };
+}
+
+for (const surface of ["insider", "filing"]) {
+    test(surface + " rows link to the original HTTPS SEC document in a separate tab", () => {
+        const row = secRows()[surface]("https://www.sec.gov/Archives/example.htm?a=1&b=2");
+        const links = row.match(/<a\b[^>]*>/gi) || [];
+        assert.equal(links.length, 1);
+        assert.match(links[0], / href="https:\/\/www\.sec\.gov\/Archives\/example\.htm\?a=1&amp;b=2"/);
+        assert.match(links[0], / target="_blank"/);
+        assert.match(links[0], / rel="noopener noreferrer"/);
+        assert.match(row, /Example &lt;Co&gt; &amp; Co/);
+    });
+
+    test(surface + " rows retain plain text when the SEC link is missing or untrusted", () => {
+        const render = secRows()[surface];
+        for (const url of [undefined, "", "http://www.sec.gov/example", "//www.sec.gov/example",
+            "https://www.sec.gov.example.org/", "https://www.sec.gov@example.org/",
+            "https://example.org/www.sec.gov/", "javascript:void(0)"]) {
+            const row = render(url);
+            assert.match(row, /Example &lt;Co&gt; &amp; Co/, String(url));
+            assert.doesNotMatch(row, /<a\b|\bhref\s*=/i, String(url));
+        }
+    });
+}
+
 test("missing holding rows retain their disclosure control and native cells do not imply dollars", () => {
     const core = {};
     vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, "../../static/js/core.js"), "utf8")
