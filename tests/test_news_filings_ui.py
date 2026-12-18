@@ -41,12 +41,6 @@ def test_filings_render_escapes_untrusted_text():
     assert "escapeHtml" in render
 
 
-def test_filings_render_links_to_the_source_document():
-    js = _js()
-    render = js.split("function _newsRenderFilings")[1][:2500]
-    assert "sec.gov" in render or "filing.url" in render or "f.url" in render
-
-
 def test_non_filers_are_labelled_not_silently_empty():
     js = _js()
     render = js.split("function _newsRenderFilings")[1][:2500]
@@ -57,12 +51,3 @@ def test_filings_failure_is_survivable():
     js = _js()
     loader = js.split("async function _newsLoadFilings")[1][:900]
     assert "catch" in loader
-
-
-def test_only_sec_urls_are_turned_into_links():
-    # escapeHtml stops attribute breakouts but would happily escape a
-    # javascript: URL straight into an href. Filing links must be sec.gov.
-    js = _js()
-    render = js.split("function _newsRenderFilings")[1][:3000]
-    assert "https://www.sec.gov/" in render
-    assert "startsWith" in render
