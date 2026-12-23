@@ -5,7 +5,7 @@ import pytest
 
 from app.models import Holding, RealizedTrade
 from app.routers import portfolio as portfolio_router
-from app.services import portfolio_valuation
+from app.services import portfolio_valuation, stock_service
 
 
 def _holding(db, *, watchlist=False):
@@ -32,13 +32,51 @@ def _assert_no_removal_mutation(db, holding_id):
     assert not db.dirty
 
 
+@pytest.mark.parametrize("field", ["currentPrice", "regularMarketPrice", "navPrice"])
+def test_market_sale_uses_raw_cached_unit_price_on_both_paths(
+    db, api_client, fake_market_data, field
+):
+    market = fake_market_data(info={"ACME": {field: 0.0101, "currency": " USD "}})
+    holding = _holding(db)
+    holding.shares, holding.avg_cost = 200_000, 0.0099
+    db.commit()
+    url = f"/api/portfolio/holdings/{holding.id}"
+    assert stock_service.get_stock_data("ACME")["current_price"] == 0.01
+    with api_client(portfolio_router.router) as client:
+        assert client.put(url, json={"shares": 100_000}).status_code == 200
+        assert client.delete(url).status_code == 200
+    db.expire_all()
+    trades = db.query(RealizedTrade).all()
+    assert len(trades) == 2
+    for trade in trades:
+        assert (trade.sale_price, trade.avg_cost, trade.realized_gain) == (0.0101, 0.0099, 20)
+        assert (trade.sale_currency, trade.sale_price_source) == ("USD", "market_quote")
+    assert market.calls == [("get_info", "ACME")]
+
+
+@pytest.mark.parametrize("info", [
+    {"currentPrice": 0.0101}, {"currentPrice": 0.0101, "currency": "GBp"}, None,
+    {"currentPrice": True, "currency": "USD"}, {"currentPrice": "0.0101", "currency": "USD"},
+])
+def test_untrusted_raw_quote_cannot_record_sale(
+    db, api_client, fake_market_data, info
+):
+    fake_market_data(info={"ACME": info} if info else {})
+    holding = _holding(db)
+    url = f"/api/portfolio/holdings/{holding.id}"
+    with api_client(portfolio_router.router) as client:
+        assert client.put(url, json={"shares": 1}).status_code == 409
+        assert client.delete(url).status_code == 409
+    _assert_no_removal_mutation(db, holding.id)
+
+
 def test_missing_quote_returns_actionable_conflict_with_zero_mutation(
     db, api_client, monkeypatch
 ):
     holding = _holding(db)
     monkeypatch.setattr(
         portfolio_router,
-        "get_stock_data",
+        "get_sale_quote",
         lambda _ticker: {"current_price": 0, "currency": "USD"},
     )
 
@@ -64,7 +102,7 @@ def test_foreign_ambiguous_or_nonfinite_quote_cannot_remove(
     db, api_client, monkeypatch, quote
 ):
     holding = _holding(db)
-    monkeypatch.setattr(portfolio_router, "get_stock_data", lambda _ticker: quote)
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", lambda _ticker: quote)
 
     response = api_client(portfolio_router.router).delete(
         f"/api/portfolio/holdings/{holding.id}"
@@ -82,7 +120,7 @@ def test_explicit_usd_price_locks_manual_provenance_without_loading_a_quote(
     def quote_must_not_run(_ticker):
         raise AssertionError("explicit sale must not load a quote")
 
-    monkeypatch.setattr(portfolio_router, "get_stock_data", quote_must_not_run)
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", quote_must_not_run)
     response = api_client(portfolio_router.router).request(
         "DELETE",
         f"/api/portfolio/holdings/{holding.id}",
@@ -112,7 +150,7 @@ def test_retry_after_a_committed_removal_cannot_record_the_sale_twice(
     def quote_must_not_run(_ticker):
         raise AssertionError("explicit sale must not load a quote")
 
-    monkeypatch.setattr(portfolio_router, "get_stock_data", quote_must_not_run)
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", quote_must_not_run)
     request = {
         "sale_price": 123.45,
         "sale_currency": "USD",
@@ -140,7 +178,7 @@ def test_valid_explicit_usd_market_quote_records_market_provenance(
     holding = _holding(db)
     monkeypatch.setattr(
         portfolio_router,
-        "get_stock_data",
+        "get_sale_quote",
         lambda _ticker: {
             "current_price": 126.5,
             "currency": "USD",
@@ -165,7 +203,7 @@ def test_display_usd_without_source_currency_cannot_create_a_sale_or_gain(
     holding = _holding(db)
     monkeypatch.setattr(
         portfolio_router,
-        "get_stock_data",
+        "get_sale_quote",
         lambda _ticker: {
             "current_price": 103.0,
             "currency": "USD",
@@ -216,7 +254,7 @@ def test_watchlist_removal_never_loads_a_quote_or_records_a_sale(
     def quote_must_not_run(_ticker):
         raise AssertionError("watchlist discard must not load a quote")
 
-    monkeypatch.setattr(portfolio_router, "get_stock_data", quote_must_not_run)
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", quote_must_not_run)
 
     response = api_client(portfolio_router.router).delete(
         f"/api/portfolio/holdings/{holding.id}"
@@ -234,7 +272,7 @@ def test_unpriceable_partial_reduction_also_leaves_shares_and_ledger_unchanged(
     holding = _holding(db)
     monkeypatch.setattr(
         portfolio_router,
-        "get_stock_data",
+        "get_sale_quote",
         lambda _ticker: {"current_price": 140, "currency": "CAD"},
     )
 

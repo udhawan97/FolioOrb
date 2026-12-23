@@ -35,9 +35,9 @@ const formatUsdTiny = (n) => {
 const formatTradeUnitPrice = (n) => {
     const value = toNumber(n);
     if (value <= 0) return "Unknown";
-    // Keep the recorded sub-cent price when four decimals would change it.
-    if (value < 0.01 && Number(value.toFixed(4)) !== value) return `$${value}`;
-    return formatUsdTiny(value);
+    // Pad ordinary prices only when the recorded unit value stays exact.
+    const padded = value.toFixed(value < 0.01 ? 4 : 2);
+    return `$${Number(padded) === value ? padded : value}`;
 };
 const formatCompactNumber = (n) => {
     const value = toNumber(n);

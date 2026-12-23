@@ -45,7 +45,7 @@ def _csv_rows(payload):
 def _client(api_client, monkeypatch):
     monkeypatch.setattr(portfolio_valuation, "get_portfolio_quotes", _quotes)
     monkeypatch.setattr(
-        portfolio, "get_stock_data", lambda _ticker: pytest.fail("Unexpected sale quote")
+        portfolio, "get_sale_quote", lambda _ticker: pytest.fail("Unexpected sale quote")
     )
     with api_client(portfolio.router) as client:
         yield client
@@ -92,7 +92,7 @@ def test_blank_csv_cost_keeps_prices_and_blocks_sales_until_separate_correction(
     with pytest.raises(ValueError, match="average cost"):
         portfolio_planning.rehearse_buy(db, 1, holding.id, Decimal(30), quote_loader=_quotes)
     with pytest.raises(portfolio_valuation.FinancialArithmeticError, match="average cost"):
-        RealizedSaleLedger(db, 1, quote_loader=portfolio.get_stock_data).stage_reduction(holding, 1)
+        RealizedSaleLedger(db, 1, quote_loader=portfolio.get_sale_quote).stage_reduction(holding, 1)
 
     assert client.put(url, json={"avg_cost": 10}).status_code == 200
     assert client.put(url, json={"shares": 1, "sale_price": 15}).status_code == 200
@@ -191,6 +191,91 @@ def test_csv_preserves_exact_units_on_large_sale_and_correction(db, client, cost
     )
     assert result.status_code == 200
     check_recap(price, cost)
+
+
+def test_recorded_units_survive_threshold_crossing_and_corrections(db, client, fake_market_data):
+    market = fake_market_data()
+    db.add(Holding(id=1, portfolio_id=1, ticker="SYN", shares=100_001, avg_cost=0.0099))
+    db.commit()
+    result = client.put(API + "/holdings/1", json={"shares": 1, "sale_price": 0.0101})
+    assert result.status_code == 200
+    assert not market.calls
+    cases = [
+        (0.0101, 0.0099, 20), (0.0102, 0.0099, 30),
+        (0.0124, 0.0101, 230), (0.0099, 0.0101, -20), (1.27, 1.25, 2000),
+    ]
+    for index, (price, cost, gain) in enumerate(cases):
+        if index:
+            result = client.patch(API + "/trades/1", json={"avg_cost": cost, "sale_price": price})
+            assert result.status_code == 200 and result.json()["realized_gain"] == gain
+        db.expunge_all()
+        sale = db.query(RealizedTrade).one()
+        assert (sale.sale_price, sale.avg_cost, sale.realized_gain) == (price, cost, gain)
+        pnl = client.get(API + "/pnl").json()["trades"][0]
+        assert (pnl["sale_price"], pnl["avg_cost"], pnl["realized_gain"]) == (price, cost, gain)
+        summary = client.get(API + "/realized-summary").json()["summary"]
+        detail, total = _csv_rows(portfolio_records.build_realized_recap_csv(
+            db, 1, sale.created_at.year
+        ))
+        assert float(detail["sale_price_usd"]) == price
+        assert float(detail["average_cost_usd"]) == cost
+        for row in (detail, total):
+            assert float(row["realized_gain_usd"]) == summary["realized_gain"] == gain
+            assert float(row["proceeds_usd"]) == summary["proceeds"] == round(price * 100_000)
+            assert float(row["average_cost_basis_usd"]) == summary["cost_basis"] == round(
+                cost * 100_000
+            )
+
+
+def test_recap_and_csv_sum_individually_rounded_trades_and_preserve_history(db, client):
+    trades = [_sale("SYN", 0.005), _sale("SYN", 0.005)]
+    for sale in trades:
+        sale.sale_price, sale.realized_gain = 1.005, 1
+    db.add_all(trades)
+    db.commit()
+    recap = client.get(API + "/realized-summary").json()
+    rows = _csv_rows(portfolio_records.build_realized_recap_csv(db, 1, recap["year"]))
+    for row in (recap["summary"], recap["by_ticker"][0]):
+        assert row["proceeds"] == float(rows[-1]["proceeds_usd"]) == 2.02
+        assert row["cost_basis"] == float(rows[-1]["average_cost_basis_usd"]) == 0.02
+        assert row["realized_gain"] == float(rows[-1]["realized_gain_usd"]) == 2
+    assert all(row["proceeds_usd"] == "1.01" for row in rows[:-1])
+
+
+def test_old_half_cent_gain_is_not_rebuilt_by_a_date_correction_or_export(db, client):
+    sale = _sale("LEGACY", 10)
+    sale.shares_sold, sale.sale_price, sale.realized_gain = 0.5, 10.01, 0
+    db.add(sale)
+    db.commit()
+    result = client.patch(f"{API}/trades/{sale.id}", json={"sale_date": "2025-01-02"})
+    assert result.status_code == 200
+    summary = client.get(API + "/realized-summary?year=2025").json()
+    assert summary["summary"]["realized_gain"] == 0
+    rows = _csv_rows(portfolio_records.build_realized_recap_csv(db, 1, 2025))
+    assert [row["realized_gain_usd"] for row in rows] == ["0.00", "0.00"]
+    db.expire_all()
+    assert sale.realized_gain == 0
+
+
+def test_unrepresentable_sale_percentage_rolls_back_reduction(db, client):
+    holding = Holding(id=1, portfolio_id=1, ticker="TINY", shares=2, avg_cost=1e-320)
+    db.add(holding)
+    db.commit()
+    result = client.put(API + "/holdings/1", json={"shares": 1, "sale_price": 1})
+    assert result.status_code == 422
+    assert holding.shares == 2 and db.query(RealizedTrade).count() == 0
+    assert db.query(PortfolioSnapshot).count() == 0
+
+
+def test_unrepresentable_sale_percentage_rolls_back_correction(db, client):
+    sale = _sale("OLD", 10)
+    db.add(sale)
+    db.commit()
+    result = client.patch(f"{API}/trades/{sale.id}", json={"avg_cost": 1e-320})
+    assert result.status_code == 422
+    db.expire_all()
+    assert sale.avg_cost == 10 and sale.realized_gain == 5
+    assert db.query(PortfolioSnapshot).count() == 0
 
 
 def test_legacy_sale_suppresses_only_affected_results_until_corrected(db, client):

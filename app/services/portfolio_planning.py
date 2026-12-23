@@ -27,6 +27,11 @@ TARGET_TOTAL_BPS = 10_000
 MAX_REHEARSAL_CASH = Decimal("100000000.00")
 
 
+def _owned_position(is_watchlist: bool | None, shares: float | None) -> bool:
+    # A nullable watchlist flag must be explicitly false to qualify for targets.
+    return is_watchlist is False and (shares or 0) > 0
+
+
 def _eligible_holdings(db: Session, portfolio_id: int) -> list[Holding]:
     """Active owned positions eligible for targets, in stable insertion order.
 
@@ -35,13 +40,10 @@ def _eligible_holdings(db: Session, portfolio_id: int) -> list[Holding]:
     applied here.  The repository already guarantees ascending-id order, so the
     local ORDER BY goes with the query.
     """
-    # `is_watchlist is False` rather than `not holding.is_watchlist`: the column
-    # is nullable, and the SQL predicate this replaced (`is_(False)`) excluded a
-    # NULL row. Keeping that exact semantic makes the swap behaviour-preserving.
     return [
         holding
         for holding in holdings_repository.active(db, portfolio_id)
-        if holding.is_watchlist is False and (holding.shares or 0) > 0
+        if _owned_position(holding.is_watchlist, holding.shares)
     ]
 
 
@@ -82,6 +84,27 @@ def target_snapshot(db: Session, portfolio_id: int) -> dict:
             for holding in holdings
         ],
     }
+
+
+def reconcile_returning_target(
+    db: Session, holding: Holding, *, is_watchlist: bool | None, shares: float | None,
+) -> None:
+    """Drop only a returning target that no longer fits the active plan.
+
+    Call under the financial writer before applying the edit. The current
+    snapshot still excludes this position, so its remaining weight is available.
+    """
+    target = holding.target_weight_bps
+    if not holding.is_active or not _valid_target(target) or target == 0:
+        return
+    if _owned_position(holding.is_watchlist, holding.shares):
+        return
+    returning = _owned_position(
+        holding.is_watchlist if is_watchlist is None else is_watchlist,
+        holding.shares if shares is None else shares,
+    )
+    if returning and target > target_snapshot(db, holding.portfolio_id)["remaining_bps"]:
+        holding.target_weight_bps = None
 
 
 def replace_targets(

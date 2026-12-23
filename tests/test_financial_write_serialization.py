@@ -273,7 +273,7 @@ def test_update_resuming_after_removal_cannot_sell_archived_shares_again(
             "source_currency": "USD",
         }
 
-    monkeypatch.setattr(portfolio_router, "get_stock_data", paused_quote)
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", paused_quote)
     update_session = session_factory()
     remove_session = session_factory()
 
@@ -862,7 +862,7 @@ def test_state_change_after_quote_discovery_never_loads_provider_under_writer(
         "begin_financial_write",
         pause_reduction_writer,
     )
-    monkeypatch.setattr(portfolio_router, "get_stock_data", provider_must_not_run)
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", provider_must_not_run)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(

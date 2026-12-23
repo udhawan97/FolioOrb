@@ -11,7 +11,7 @@ import hashlib
 import io
 import json
 from datetime import datetime, timezone
-from decimal import Decimal, DecimalException, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from sqlalchemy.orm import Session
@@ -26,7 +26,7 @@ from app.models import (
 )
 from app.schema_meta import SCHEMA_VERSION
 from app.services import financial_currency
-from app.services.cost_basis import has_average_cost
+from app.services.cost_basis import SALE_PRECISION, has_average_cost, sale_cents, sale_decimal
 from app.services.holdings_csv import escape_csv_cell
 from app.version import __version__
 
@@ -66,25 +66,8 @@ def _csv_bytes(columns: tuple[str, ...], rows: list[dict]) -> bytes:
     return ("\ufeff" + buffer.getvalue()).encode("utf-8")
 
 
-def _stored_decimal(value) -> Decimal:
-    """Reject corrupt stored financial facts instead of exporting NaN or infinity."""
-    try:
-        number = Decimal(str(value if value is not None else 0))
-    except (DecimalException, TypeError, ValueError) as exc:
-        raise ValueError("Stored sale facts must be finite numbers") from exc
-    if not number.is_finite():
-        raise ValueError("Stored sale facts must be finite numbers")
-    return number
-
-
-def _money(value) -> Decimal:
-    return _stored_decimal(value).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP
-    )
-
-
 def _decimal_value(value, places: int) -> Decimal:
-    number = _stored_decimal(value)
+    number = sale_decimal(value)
     quantizer = Decimal(1).scaleb(-places)
     return number.quantize(quantizer, rounding=ROUND_HALF_UP)
 
@@ -122,20 +105,25 @@ def build_realized_recap_csv(
         trade for trade in trades
         if trade.created_at is not None and trade.created_at.year == year
     ]
+    with localcontext(prec=SALE_PRECISION):
+        return _recap_csv(portfolio, year, selected)
+
+
+def _recap_csv(portfolio: Portfolio, year: int, selected: list[RealizedTrade]) -> bytes:
     rows = []
     total_proceeds = Decimal("0.00")
     total_basis = Decimal("0.00")
     total_gain = Decimal("0.00")
     missing_cost = False
     for trade in selected:
-        shares = _stored_decimal(trade.shares_sold)
-        price = _stored_decimal(trade.sale_price)
-        proceeds = _money(shares * price)
+        shares = sale_decimal(trade.shares_sold)
+        price = sale_decimal(trade.sale_price)
+        proceeds = sale_cents(shares * price)
         total_proceeds += proceeds
-        cost = _stored_decimal(trade.avg_cost)
+        cost = sale_decimal(trade.avg_cost)
         if cost > 0:
-            basis = _money(shares * cost)
-            gain = _money(trade.realized_gain)
+            basis = sale_cents(shares * cost)
+            gain = sale_cents(sale_decimal(trade.realized_gain))
             total_basis += basis
             total_gain += gain
         else:

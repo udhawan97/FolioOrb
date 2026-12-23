@@ -925,7 +925,7 @@ test("missing open or historical costs keep known prices visible while withholdi
     assert.match(describePortfolioSyncQuality(legacy).text, /1 past sale without/);
 });
 
-test("realized sale prices and average costs retain tiny unit prices in both columns", () => {
+test("realized sale prices and average costs retain fractional cents in both columns", () => {
     const rows = [];
     const table = { insertRow: () => { const row = {}; rows.push(row); return row; } };
     const { renderRealizedTable } = valuationHarness(["renderRealizedTable"], {
@@ -938,12 +938,18 @@ test("realized sale prices and average costs retain tiny unit prices in both col
         { ...trade, id: 2, sale_price: 0.00006, avg_cost: 0.00001 },
         { ...trade, id: 3, sale_price: 0.004, avg_cost: 32 },
         { ...trade, id: 4, sale_price: null, avg_cost: null },
+        { ...trade, id: 5, sale_price: 0.0101, avg_cost: 0.0099 },
+        { ...trade, id: 6, sale_price: 0.0124, avg_cost: 0.0101 },
+        { ...trade, id: 7, sale_price: 1.005, avg_cost: 1.234567 },
+        { ...trade, id: 8, sale_price: 1.27, avg_cost: 0.01 },
     ], { isPartial: false });
     const prices = rows.map(row => Array.from(row.innerHTML.matchAll(/<td class="text-end">([^<]*)<\/td>/g),
         match => match[1]).slice(1, 3));
     assert.deepEqual(prices, [
         ["$0.00001", "$0.00006"], ["$0.00006", "$0.00001"],
         ["$0.0040", "$32.00"], ["Unknown", "Unknown"],
+        ["$0.0101", "$0.0099"], ["$0.0124", "$0.0101"],
+        ["$1.005", "$1.234567"], ["$1.27", "$0.01"],
     ]);
 });
 

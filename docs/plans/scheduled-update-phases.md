@@ -476,3 +476,23 @@ and restore, then verify recovery after restart. Run the desktop exit and
 release candidate tests, both Python suites, Node, Pylint and a fresh Windows
 build. Check the previous installer, upgrade and downgrade on disposable data.
 Repeat acceptance for the exact paired installers before owner approval.
+
+### Target re-entry and sale precision · PR 135
+
+Two isolated checks failed on `b284fe6`. Returning a research position restored
+a hidden 100% target over another 100%. A sale of 100,000 shares at $0.0101
+with a $0.0099 average cost recorded $10 of gain instead of $20. A simulated
+USD quote reproduced the same discrepancy on both reduction and removal.
+
+- **Plan** — Keep the other allocations unchanged. If the returning target would
+  exceed the remaining weight, leave that row unassigned. Test concurrent saves,
+  an archived research position, valid partial targets and explicit zero.
+- **Sales** — Preserve per-share inputs and verified USD prices. Round the final
+  amounts for each sale and sum the recorded gains. Check the ledger, correction,
+  annual recap, table and CSV. Verify that a date edit preserves an old gain.
+- **Recovery and release** — Repeat the isolated upgrade, failed update, restore
+  and restart. Track exact test counts and the fresh build-only Mac and Windows
+  run on [PR 135](https://github.com/udhawan97/FolioOrb/pull/135). Keep the
+  accepted release and backups in place until both installers from the intended
+  publication run are verified and approved. Revert source changes together
+  through review if necessary. Never rewrite past trades to undo a code change.

@@ -19,8 +19,14 @@ screen-reader acceptance are required before publication.
   them. An older settings file can contain a previously disconnected key.
 - Treat missing and legacy zero costs as unknown. Save a positive average cost before
   selling or blending in new purchases. Earlier trade records stay unchanged.
+- Keep fractional cents in sale prices and average costs for new sales and corrections.
+  Round each sale's proceeds, basis and gain independently to cents using half-up rounding.
+  The annual recap and CSV sum recorded gains. Empty corrections, date-only changes
+  and resubmitting the same values preserve the original gain.
 - Prevent a scheduled purchase from converting a research holding to owned shares.
   Reject stale edits and removals when the position’s ownership has changed.
+- Keep a holding's target when it returns from Research mode, including a 0% target.
+  If the total would exceed 100%, clear only the returning holding's target.
 - Keep daily valuations and saved allocation targets consistent when updates overlap.
   Discard cached financial records that could belong to a deleted portfolio.
 - Refresh holdings after CSV reconciliation and explain failed reads in Manage.

@@ -21,7 +21,7 @@ from app.schemas import (
 from app.config import settings
 from app.services.stock_service import (
     get_all_quotes,
-    get_stock_data,
+    get_sale_quote,
     ticker_shape_is_safe,
     validate_ticker_symbol,
 )
@@ -31,6 +31,7 @@ from app.services import holdings_csv
 from app.services import holdings_preview, csv_confirmation
 from app.services import holdings_repository
 from app.services import portfolio_lifecycle
+from app.services import portfolio_planning
 from app.services import portfolio_valuation
 from app.services import realized_sales
 from app.services import verdict_pipeline
@@ -585,7 +586,7 @@ def _prefetch_reduction_quote(
     if not needs_quote:
         return {}
     try:
-        return get_stock_data(ticker) or {}
+        return get_sale_quote(ticker) or {}
     except Exception:  # pylint: disable=broad-exception-caught
         # RealizedSaleLedger maps unavailable or invalid cached quotes to the
         # same actionable 409 as a live loader failure.
@@ -741,6 +742,9 @@ def update_holding(
                 },
             ) from exc
 
+    portfolio_planning.reconcile_returning_target(
+        db, holding, is_watchlist=data.is_watchlist, shares=data.shares,
+    )
     # Only update fields that were actually provided (not None)
     if data.shares is not None:
         holding.shares = data.shares
@@ -848,20 +852,10 @@ def update_realized_trade(
     db: Session = Depends(get_db),
     portfolio_id: int = 1,
 ):
-    """Correct one recorded sale in place, re-deriving its realized gain.
+    """Correct one sale owned by this portfolio using its recorded facts.
 
-    Deleting the trade and redoing the share reduction was the only way to fix a
-    mistyped price, and it re-reads the cost basis from the holding as it stands
-    now rather than as it stood at the sale — so the correction could move more
-    than the typo did. Editing the row touches only what the caller named.
-
-    ``realized_gain`` is never accepted from the caller. It is recomputed from
-    whichever of the three inputs survive the edit, so the ledger cannot hold a
-    gain that contradicts its own numbers.
-
-    Scoped by ``portfolio_id`` for the same reason the delete path is: resolving
-    a row by primary key alone lets a request scoped to one portfolio rewrite
-    another portfolio's trade.
+    Only a change in price, average cost or shares re-derives the gain. A date
+    change alone preserves the original amount, including historical rounding.
     """
     try:
         trade = realized_sales.RealizedSaleLedger(db, portfolio_id).correct(
