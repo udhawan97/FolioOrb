@@ -86,6 +86,27 @@ def test_skip_version_endpoint(client):
     assert body["skipped_version"] == "4.4.0"
 
 
+def test_update_preferences_and_inventory_hide_private_rollback_metadata(client):
+    from app import app_settings
+
+    app_settings.save_settings({
+        "rollback_point": {"version": "5.16.1", "env_backup": "/private/path",
+                           "env_sha256": "private-digest"},
+        "pending_db_restore": {"snapshot": "fixture.db", "destination": "/private/path",
+                               "environment_sha256": "private-digest", "restore_settings": True},
+    })
+    responses = [
+        client.get("/api/system/update/settings"),
+        client.put("/api/system/update/settings", json={"notify_updates": False}),
+        client.post("/api/system/update/skip", json={"version": "5.16.1"}),
+        client.get("/api/system/rollback/status"),
+    ]
+    for response in responses:
+        assert response.status_code == 200
+        assert "private" not in response.text
+    assert responses[0].json()["pending_db_restore"]["restore_settings"] is True
+
+
 def test_download_cancel_install_endpoints_return_state(client, monkeypatch):
     from app.services import update_installer
 
@@ -110,8 +131,18 @@ def test_rollback_endpoints(client, monkeypatch):
     monkeypatch.setattr(
         rollback_service,
         "rollback",
-        lambda restore_data=False: {"status": "installing", "restore": restore_data},
+        lambda restore_data=False, restore_settings=False: {
+            "status": "installing", "restore": restore_data, "settings": restore_settings,
+        },
     )
     body = client.post("/api/system/rollback", json={"restore_data": True}).json()
     assert body["status"] == "installing"
     assert body["restore"] is True
+    assert body["settings"] is False
+    endpoint = "/api/system/rollback"
+    opted_in = client.post(endpoint, json={"restore_data": True, "restore_settings": True})
+    assert opted_in.json()["settings"] is True
+    assert client.post(endpoint, json={"restore_settings": True}).status_code == 422
+    for ambiguous in (1, "true", "yes", None):
+        response = client.post(endpoint, json={"restore_data": True, "restore_settings": ambiguous})
+        assert response.status_code == 422

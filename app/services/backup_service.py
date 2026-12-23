@@ -27,8 +27,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from app import paths
-from app.services import env_file, database_generation
+from app import app_settings, paths
+from app.services import database_generation, env_file, restore_request, update_downloader
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +220,9 @@ def snapshot_env(dest_path: Path) -> Path | None:
     return dest_path
 
 
-def restore_env(env_backup: Path, ts: str | None = None) -> bool:
+def restore_env(
+    env_backup: Path, ts: str | None = None, *, expected_sha256: str | None = None
+) -> bool:
     """Atomically restore a private ``.env`` while preserving the current one."""
     env_backup = Path(env_backup)
     try:
@@ -236,6 +238,10 @@ def restore_env(env_backup: Path, ts: str | None = None) -> bool:
         # Validate, copy, chmod, and fsync the replacement before touching any
         # current profile state.
         env_file.copy_env_file(env_backup, staging)
+        if expected_sha256 and update_downloader.compute_sha256(staging) != expected_sha256:
+            raise ValueError("Saved settings changed since confirmation")
+        if expected_sha256:
+            paths.require_matching_env_database(staging, current, live_db_path())
         try:
             current.lstat()
         except FileNotFoundError:
@@ -266,15 +272,7 @@ def live_db_path() -> Path:
 
 def resolve_backup_name(name: str) -> Path:
     """Resolve one vault basename without allowing path traversal."""
-    raw = str(name or "").strip()
-    safe = Path(raw).name
-    if not raw or safe != raw or not safe.endswith(".db"):
-        raise ValueError("Invalid backup name")
-    vault = backups_dir(create=False).resolve()
-    path = (vault / safe).resolve()
-    if path.parent != vault:
-        raise ValueError("Invalid backup name")
-    return path
+    return restore_request.resolve_vault_file(backups_dir(create=False), name, ".db")
 
 
 def _vault_connection(path: Path) -> sqlite3.Connection:
@@ -582,17 +580,22 @@ def create_manual_backup() -> dict:
         return backup_info(backup)
 
 
-def queue_restore(name: str) -> dict:
-    """Verify a vault item and queue it for the next clean process start."""
-    from app import app_settings
-
-    backup = resolve_backup_name(name)
-    if not verify_vault_backup(backup):
-        raise ValueError("Refusing to queue an unverified backup")
-    requested_at = datetime.now(timezone.utc).isoformat()
-    pending = {"name": backup.name, "requested_at": requested_at}
-    app_settings.save_settings({"pending_db_restore": pending})
-    return pending
+def queue_restore(
+    name: str, *, rollback: dict | None = None, installer: Path | None = None,
+    installer_sha256: str | None = None, restore_settings: bool = False,
+) -> dict:
+    """Reserve this profile's one restore slot for the verified bytes and destination."""
+    with backup_operation(backups_dir(create=False)):
+        if app_settings.load_settings()["pending_db_restore"] is not None:
+            raise app_settings.RestoreConflictError("A restore is already queued.")
+        backup = resolve_backup_name(name)
+        verifier = verify_backup if rollback is not None else verify_vault_backup
+        if not verifier(backup):
+            raise ValueError("Refusing to queue an unverified backup")
+        return restore_request.reserve(
+            backup, live_db_path(), rollback=rollback, installer=installer,
+            installer_sha256=installer_sha256, restore_settings=restore_settings,
+        )
 
 
 def apply_pending_restore() -> dict | None:
@@ -603,26 +606,28 @@ def apply_pending_restore() -> dict | None:
     app in a startup loop. Incomplete canonical recovery is a hard, persistent
     startup barrier; no database is opened until recovery is resolved.
     """
-    from app import app_settings
+    with _operation_lock:
+        acquire_profile_lock()
+        live = live_db_path()
+        require_completed_restore(live)
+        if app_settings.load_settings()["pending_db_restore"] is None:
+            return None
+        with backup_operation(backups_dir(create=False)):
+            pending = app_settings.claim_restore()
+            if pending is None:
+                return None
+            vault = backups_dir(create=False)
+            result = _apply_restore(pending, live, vault)
+            return restore_request.complete(pending, result, vault, restore_env)
 
-    live = live_db_path()
-    require_completed_restore(live)
-    settings = app_settings.load_settings()
-    pending = settings.get("pending_db_restore")
-    if not isinstance(pending, dict) or not pending.get("name"):
-        return None
 
+def _apply_restore(pending: dict, live: Path, vault: Path) -> dict:
     now = datetime.now(timezone.utc).isoformat()
+    if pending.get("consumed"):
+        return {"status": "interrupted", "completed_at": now}
+    is_rollback = pending.get("kind") == "rollback"
     try:
-        is_rollback = pending.get("kind") == "rollback"
-        if is_rollback:
-            from app.services import update_downloader
-
-            if not pending.get("installer_sha256") or update_downloader.compute_sha256(
-                Path(pending["installer"])
-            ) != pending["installer_sha256"]:
-                raise ValueError("Queued installer changed; current data retained")
-        requested = resolve_backup_name(str(pending["name"]))
+        requested = restore_request.validate(pending, live, vault)
         verifier = verify_backup if is_rollback else verify_vault_backup
         if not verifier(requested):
             raise ValueError("Queued backup failed verification")
@@ -630,23 +635,13 @@ def apply_pending_restore() -> dict | None:
         if live.exists():
             safety = create_verified_backup(
                 label="pre-rollback-restore" if is_rollback else "pre-manual-restore",
-                include_environment=is_rollback,
+                include_environment=pending["restore_settings"],
             ).database
             safety_name = safety.name
-        restore_backup(requested, live)
-        result = {
-            "status": "restored",
-            "name": requested.name,
-            "safety_backup": safety_name,
-            "completed_at": now,
-        }
-        if is_rollback and pending.get("environment"):
-            try:
-                restore_env(backups_dir() / Path(pending["environment"]).name)
-                result["environment_status"] = "restored"
-            except Exception:  # pylint: disable=broad-except
-                result["environment_status"] = "failed"
-                logger.error("Database restored, but saved environment could not be restored")
+        restore_backup(
+            requested, live, expected_sha256=pending["sha256"],
+            expected_destination=pending["destination"],
+        )
     except RestoreRecoveryError:
         # The sidecar created before publication survives even if settings
         # cannot be written. Never clear the request or open canonical SQLite.
@@ -654,32 +649,19 @@ def apply_pending_restore() -> dict | None:
     except Exception as exc:  # pylint: disable=broad-except
         logger.error("Queued database restore failed: %s", type(exc).__name__)
         require_completed_restore(live)
-        result = {
+        return {
             "status": "failed",
-            "name": str(pending.get("name") or ""),
+            "name": str(pending.get("snapshot") or pending.get("name") or ""),
             "error": type(exc).__name__,
             "completed_at": now,
         }
-    app_settings.save_settings({
-        "pending_db_restore": None,
-        "last_db_restore": result,
-    })
-    if result["status"] == "restored" and pending.get("kind") == "rollback":
-        from app.services import update_installer
-
-        try:
-            # Recheck the pinned release digest immediately before handoff.
-            if update_downloader.compute_sha256(Path(pending["installer"])) != (
-                pending["installer_sha256"]
-            ):
-                raise ValueError("Queued installer changed before handoff")
-            update_installer.launch_installer(pending["installer"], pending["installer_sha256"])
-            result["installer_status"] = "installing"
-        except Exception:
-            logger.exception("Earlier data restored, but rollback installer could not start")
-            result["installer_status"] = "failed"
-        app_settings.save_settings({"last_db_restore": result})
-    return result
+    # From here on a failure must never be reported as a pre-swap refusal.
+    return {
+        "status": "restored",
+        "name": requested.name,
+        "safety_backup": safety_name,
+        "completed_at": now,
+    }
 
 
 def _timestamp() -> str:
@@ -867,8 +849,23 @@ def create_verified_backup(
     return VerifiedBackup(database=database, environment=environment)
 
 
+def _stage_restore(backup_path: Path, staging: Path, expected_sha256: str | None) -> None:
+    """Check the exact copy about to be published, even if the vault file changed."""
+    try:
+        shutil.copyfile(backup_path, staging)
+        if (not verify_backup(staging) or
+                (expected_sha256 and update_downloader.compute_sha256(staging) != expected_sha256)):
+            raise ValueError("Restored copy failed verification — live database left untouched")
+    except (OSError, ValueError):
+        _safe_remove(staging)
+        raise
+
+
 @database_generation.replacement
-def restore_backup(backup_path: Path, target_db: Path, ts: str | None = None) -> bool:
+def restore_backup(
+    backup_path: Path, target_db: Path, ts: str | None = None, *,
+    expected_sha256: str | None = None, expected_destination: dict | None = None,
+) -> bool:
     """Restore ``backup_path`` over ``target_db`` without destroying the current file.
 
     All profile connections must be closed. Stage and verify the replacement
@@ -883,10 +880,10 @@ def restore_backup(backup_path: Path, target_db: Path, ts: str | None = None) ->
     stamp = ts or _timestamp()
     target_db.parent.mkdir(parents=True, exist_ok=True)
     staging = target_db.parent / f"{target_db.name}.staging-{stamp}"
-    shutil.copyfile(backup_path, staging)
-    if not verify_backup(staging):
+    _stage_restore(backup_path, staging, expected_sha256)
+    if expected_destination and expected_destination != restore_request.destination(target_db):
         _safe_remove(staging)
-        raise ValueError("Restored copy failed verification — live database left untouched")
+        raise ValueError("Restore destination changed while staging the backup")
 
     # Persist the barrier BEFORE moving any canonical byte. An interrupted
     # process or incomplete recovery must remain blocked on every later start.

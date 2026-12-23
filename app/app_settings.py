@@ -46,11 +46,13 @@ DEFAULTS: dict[str, Any] = {
     "rollback_point": None,
     # The version the user last actually ran, used to detect a fresh update.
     "last_seen_version": None,
-    # Manual database restore request, applied before SQLAlchemy opens the live
-    # database on the next launch. Stores a backup basename, never an arbitrary path.
+    # Do not store a top-level "name" here. Older binaries would restore it
+    # without checking the destination, accepted bytes or settings consent.
     "pending_db_restore": None,
     # Last manual restore outcome for an honest post-restart status message.
     "last_db_restore": None,
+    # Show a failed or interrupted restore at the next app launch too.
+    "restore_notice": None,
 }
 
 
@@ -88,9 +90,28 @@ def save_settings(values: dict[str, Any]) -> dict[str, Any]:
     """
     with _write_lock:
         merged = load_settings()
+        if (values.get("pending_db_restore") is not None
+                and merged.get("pending_db_restore") is not None):
+            raise RestoreConflictError("A restore is already queued. Review Backup Vault.")
         merged.update({key: value for key, value in values.items() if key in DEFAULTS})
         _atomic_write(settings_path(), merged)
         return merged
+
+
+class RestoreConflictError(ValueError):
+    """A different restore owns this profile's single pending slot."""
+
+
+def claim_restore() -> dict | None:
+    """Persist a non-replayable marker before touching live profile files."""
+    with _write_lock:
+        settings = load_settings()
+        pending = settings["pending_db_restore"]
+        if pending is None:
+            return None
+        settings["pending_db_restore"] = {"consumed": True}
+        _atomic_write(settings_path(), settings)
+        return pending if isinstance(pending, dict) else {}
 
 
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:

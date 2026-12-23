@@ -442,3 +442,23 @@ in actual Safari. No automatic import, saved file history, provider calls or AI 
 Rollback a rejected dependency input and its three locks together through a reviewed
 PR; retain the independent lint repair and accurate Phase5A history, appending the
 rollback evidence. Current results and integration state belong in PR127.
+
+### 2026-12-23 · 5.17.0 source candidate
+
+From main `489950d`, review of phases 3, 4, 5A and 6A found stale import,
+valuation and recovery states. The candidate reconciles an uncertain CSV result,
+checks current holdings at write time and keeps missing acquisition cost unknown.
+New sales and blending require a confirmed cost. A data rollback retains current
+provider settings unless the user separately requests saved settings.
+The source transition fixture covered 5.16.1 to 5.17.0, including a restart
+and a restore. Safari exercised lost confirmation and refresh recovery.
+Phase 5B remains separate.
+
+For 6B the Release workflow now verifies the exact staged EXE on a disposable
+Windows x64 runner. Require the PR checks, artifact IDs, installer hashes and
+owner review in `packaging/RELEASE_ACCEPTANCE.md`. A silent reinstall does
+not establish a cross-version upgrade, downgrade or interactive accessibility.
+Track hosted results on the PR and qualification against the publication run.
+On failure, retain the previous release and verified backups. Revert coupled
+source and tests together through review. Never replay a pending restore with
+an older binary or reset a user's profile to back out a source change.

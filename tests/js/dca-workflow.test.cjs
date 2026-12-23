@@ -853,3 +853,18 @@ test("visible DCA history renders from the same successful panel read", async ()
     assert.equal(document.elements.get("dca-load-status").hidden, true);
     assert.equal(ledgerReads, 1);
 });
+
+test("a denied cost blend explains the required correction without announcing an applied buy", async () => {
+    const messages = [];
+    const workflow = createDcaWorkflow({
+        workspace: emptyWorkspace({ response: async () => ({
+            ok: false, status: 400, json: async () => ({
+                detail: "Save a positive average cost before adding a buy to this position.",
+            }),
+        }) }),
+        document: fakeDocument(),
+        notify: (...args) => messages.push(args),
+    });
+    await workflow.handleAction(actionEvent({ dcaAction: "apply", cid: "3" }));
+    assert.deepEqual(messages, [["Save a positive average cost before adding a buy to this position.", "danger"]]);
+});

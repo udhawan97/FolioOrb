@@ -25,7 +25,9 @@ def portfolio_state_signature(signals: dict[str, dict], alloc_map: dict[str, flo
     secondary_action = ranked[1] if counts[ranked[1]] > 0 else "none"
 
     max_alloc = max(alloc_map.values(), default=0)
-    if max_alloc >= 25:
+    if not alloc_map:
+        concentration_band = "unavailable"
+    elif max_alloc >= 25:
         concentration_band = "high"
     elif max_alloc >= 12:
         concentration_band = "medium"

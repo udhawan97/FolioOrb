@@ -296,12 +296,12 @@ def _prospective_env_source(data_root: Path, frozen: bool, explicit: bool) -> Pa
     return legacy if legacy.exists() else current
 
 
-def _dotenv_database_url(env_path: Path) -> str | None:
+def _dotenv_database_url(env_path: Path, *, interpolate: bool = True) -> str | None:
     if not env_path.is_file():
         return None
     from dotenv import dotenv_values
 
-    value = dotenv_values(env_path).get("DATABASE_URL")
+    value = dotenv_values(env_path, interpolate=interpolate).get("DATABASE_URL")
     return str(value).strip() if value else None
 
 
@@ -360,6 +360,28 @@ def _sqlite_profile_database(
         ) from exc
 
     return f"sqlite:///{database_path.as_posix()}", database_path
+
+
+def require_matching_env_database(staged: Path, current: Path, selected: Path) -> None:
+    """A restored dotenv must not redirect a later launch to another database.
+
+    The process environment already pins today's selection by restore time.
+    Compare the file's own selection for a future start without that override.
+    """
+    configured = _dotenv_database_url(staged, interpolate=False)
+    if configured and "${" in configured:
+        # Interpolation could read a URL pinned by this process that will no
+        # longer be present when an older binary opens the profile.
+        raise ProfileConfigurationError("Saved settings use a variable database destination.")
+    if configured is None and _dotenv_database_url(current, interpolate=False) is None:
+        return
+    root = current.parent.resolve()
+    if configured is None:
+        target = (root / _CANONICAL_RELATIVE_DATABASE).resolve()
+    else:
+        _, target = _sqlite_profile_database(configured, root, explicit_data_root=True)
+    if target != selected.resolve():
+        raise ProfileConfigurationError("Saved settings would change the selected database.")
 
 
 def resolve_runtime_profile() -> RuntimeProfile:

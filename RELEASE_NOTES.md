@@ -1,10 +1,29 @@
-# Proposed release notes — unpublished source candidate
+# FolioOrb v5.17.0 · Source candidate
 
-These changes are intended for the next release. No release tag or published installer
-has been created for this work; native installation and screen-reader acceptance remain
-separate from source verification.
+The current stable installers are still v5.16.1. Native install, upgrade, rollback and
+screen-reader acceptance are required before publication.
+
+## Added
+
+- Preview a template CSV, review valid rows and exclusions, then confirm the additions
+  together. If the response is interrupted, compare the original rows to saved holdings
+  before trying another import.
+- Compare verified Review Bundles locally through the comparison service. The file picker
+  is still planned.
 
 ## Fixed
+
+- Bind a queued restore to the chosen database and verified backup. Protect a previous
+  backup if exporting its replacement fails.
+- Keep current provider settings during rollback unless you explicitly choose to restore
+  them. An older settings file can contain a previously disconnected key.
+- Treat missing and legacy zero costs as unknown. Save a positive average cost before
+  selling or blending in new purchases. Earlier trade records stay unchanged.
+- Prevent a scheduled purchase from converting a research holding to owned shares.
+  Reject stale edits and removals when the position’s ownership has changed.
+- Keep daily valuations and saved allocation targets consistent when updates overlap.
+  Discard cached financial records that could belong to a deleted portfolio.
+- Refresh holdings after CSV reconciliation and explain failed reads in Manage.
 
 - Keep saved positions visible when quotes fail, and keep unavailable prices distinct from zero.
 - Label known USD subtotals; withhold incomplete whole-portfolio returns, allocations, and

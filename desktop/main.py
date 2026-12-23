@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 # PyInstaller's --windowed/console=False mode sets sys.stdout/sys.stderr to
 # None (no console attached, no pipe to redirect to). Any print() call would
@@ -603,9 +604,28 @@ def _fsync_parent(path: str) -> None:
         os.close(fd)
 
 
-def _write_binary_file(path: str, payload: bytes) -> str:
+def _check_backup_destination(source: Path, destination: Path) -> None:
+    """Protect the selected snapshot, live SQLite database and its sidecars."""
+    from app.services import backup_service
+
+    live = backup_service.live_db_path()
+    protected = [source, live] + [
+        Path(f"{live}{suffix}") for suffix in ("-wal", "-shm", "-journal", ".restore-in-progress")
+    ]
+    resolved = destination.resolve()
+    for item in protected:
+        if (resolved == item.resolve() or
+                (destination.exists() and item.exists() and destination.samefile(item))):
+            raise ValueError("Choose a destination outside the live database and source backup")
+
+
+def _write_binary_file(
+    path: str, payload: bytes | Path, *, expected_sha256: str | None = None
+) -> str:
     """Write through one private sibling temp, then atomically replace the target."""
     target = os.path.abspath(path)
+    if isinstance(payload, Path):
+        _check_backup_destination(payload, Path(target))
     parent = os.path.dirname(target)
     os.makedirs(parent, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
@@ -617,9 +637,21 @@ def _write_binary_file(path: str, payload: bytes) -> str:
         except OSError:
             pass
         with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
+            if isinstance(payload, Path):
+                with payload.open("rb") as source:
+                    shutil.copyfileobj(source, handle)
+            else:
+                handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        if isinstance(payload, Path):
+            from app.services import backup_service, update_downloader
+
+            staged = Path(temp_name)
+            if (update_downloader.compute_sha256(staged) != expected_sha256
+                    or not backup_service.verify_vault_backup(staged)):
+                raise ValueError("Backup changed during export")
+            _check_backup_destination(payload, Path(target))
         os.replace(temp_name, target)
         try:
             _fsync_parent(target)
@@ -688,11 +720,12 @@ class _NativeBridge:  # pylint: disable=too-few-public-methods
         try:
             import webview
 
-            from app.services import backup_service
+            from app.services import backup_service, update_downloader
 
             source = backup_service.resolve_backup_name(name)
             if not source.exists() or not backup_service.verify_vault_backup(source):
                 return {"saved": False, "path": None, "error": "unverified_backup"}
+            digest = update_downloader.compute_sha256(source)
             window = webview.active_window()
             if window is None:
                 return {"saved": False, "path": None}
@@ -702,7 +735,7 @@ class _NativeBridge:  # pylint: disable=too-few-public-methods
             path = result[0] if isinstance(result, (list, tuple)) else result
             if not path:
                 return {"saved": False, "path": None}
-            shutil.copyfile(source, path)
+            _write_binary_file(path, source, expected_sha256=digest)
             return {"saved": True, "path": path}
         except Exception as exc:  # pylint: disable=broad-except
             return {"saved": False, "path": None, "error": type(exc).__name__}

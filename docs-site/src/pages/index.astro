@@ -1,6 +1,6 @@
 ---
 /**
- * FolioOrb public home — v5.16.1 review ledger.
+ * FolioOrb public home.
  *
  * One bounded story: holdings → local read → attention → portable record.
  * Real product captures prove the claims; release metadata progressively
@@ -15,7 +15,7 @@ const RELEASES = `${GITHUB}/releases`;
 const RELEASES_LATEST = `${RELEASES}/latest`;
 const LATEST_MAIN = `${RELEASES}/tag/latest-main`;
 const RAW = 'https://raw.githubusercontent.com';
-const APP_VERSION = 'v5.16.1';
+const APP_VERSION = 'v5.17.0';
 
 const asset = (path) => `${base}/assets/${path}`;
 const shot = (path) => `${base}/assets/shots/${path}`;
@@ -139,7 +139,7 @@ const proof = [
             <li>SHA-256 checksums</li>
           </ul>
           <div class="release-line" id="release-line">
-            <span class="release-source">Source {APP_VERSION}</span>
+            <span class="release-source">Source candidate {APP_VERSION}</span>
             <span aria-hidden="true">·</span>
             <a data-role="release-link" href={RELEASES_LATEST}>Latest stable release</a>
             <span data-role="release-meta" hidden></span>
@@ -230,16 +230,16 @@ const proof = [
       <section class="current-section section-shell" aria-labelledby="current-title">
         <div class="current-card reveal">
           <div>
-            <p class="section-label">Current source · {APP_VERSION}</p>
-            <h2 id="current-title">The public surface now matches the hardened review workflow.</h2>
+            <p class="section-label">Source candidate · {APP_VERSION}</p>
+            <h2 id="current-title">Review changes before they reach your portfolio.</h2>
           </div>
           <div class="current-copy">
-            <p>This patch refreshes documentation and moves one-line source installs onto a durable profile outside the replaceable code tree. Core portfolio behavior remains the v5.16 hardening release:</p>
+            <p>These changes are in the source candidate. The stable download still provides the last published release.</p>
             <ul>
-              <li>one checksummed review bundle;</li>
-              <li>responsive CSV provider work and fresh reconciliation;</li>
-              <li>one fail-closed runtime profile;</li>
-              <li>explicit duplicate-row recovery with verified backup and no recorded sale.</li>
+              <li>Preview CSV rows, confirm additions and check what saved after an interruption.</li>
+              <li>See when a missing purchase cost makes profit unknown.</li>
+              <li>Keep research holdings separate from scheduled purchases.</li>
+              <li>Choose separately whether to restore earlier provider settings during rollback.</li>
             </ul>
             <a href={doc('release-notes')}>Read the release notes <span aria-hidden="true">→</span></a>
           </div>

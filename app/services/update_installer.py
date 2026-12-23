@@ -254,6 +254,9 @@ def _create_rollback_point() -> dict | None:
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
+        rollback["db_sha256"] = update_downloader.compute_sha256(point.database)
+        if point.environment:
+            rollback["env_sha256"] = update_downloader.compute_sha256(point.environment)
         app_settings.save_settings({"rollback_point": rollback})
     except Exception as exc:  # pylint: disable=broad-except
         logger.error("Could not record pre-update backup: %s", type(exc).__name__)

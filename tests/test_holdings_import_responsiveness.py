@@ -50,8 +50,8 @@ def _client(tmp_path):
     return TestClient(app), session_factory, engine
 
 
-def _upload(ticker: str):
-    csv_text = f"{TEMPLATE_HEADER}\n{ticker},1,,false,auto,\n"
+def _upload(ticker: str, avg_cost: str = ""):
+    csv_text = f"{TEMPLATE_HEADER}\n{ticker},1,{avg_cost},false,auto,\n"
     return {"file": ("holdings.csv", csv_text, "text/csv")}
 
 
@@ -500,7 +500,7 @@ def test_import_racing_dca_apply_uses_one_active_holding(tmp_path, monkeypatch):
         import_future = pool.submit(
             client.post,
             "/api/portfolio/holdings/import",
-            files=_upload("RACE"),
+            files=_upload("RACE", avg_cost="100"),
         )
         dca_future = pool.submit(apply_dca)
         imported = import_future.result(timeout=15)
@@ -521,3 +521,5 @@ def test_import_racing_dca_apply_uses_one_active_holding(tmp_path, monkeypatch):
     assert imported.status_code == 200
     assert dca_result["contribution"]["status"] == "applied"
     assert len(active) == 1
+    assert active[0].avg_cost == 100
+    assert active[0].shares == 0.5 + imported.json()["added"]

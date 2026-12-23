@@ -46,7 +46,7 @@
             "update-mark", "update-spinner", "update-sheet-title", "update-sub",
             "update-progress", "update-progress-fill", "update-progress-meta",
             "update-notes-wrap", "update-notes", "update-trust", "update-trust-text",
-            "update-rollback", "update-rollback-restore-data",
+            "update-rollback", "update-rollback-restore-data", "update-rollback-restore-settings",
             "update-actions", "update-primary", "update-secondary",
             "update-tertiary", "update-notes-link", "update-skip", "update-releases-link",
             "update-pref-auto", "update-pref-notify", "update-version-line", "update-restore"
@@ -255,8 +255,7 @@
             // friendly `error` message we fall back to.
             el.updateSheetTitle.textContent = ERROR_TITLES[state.reason]
                 || state.error || "Couldn't check for updates";
-            el.updateSub.textContent = "You're still on FolioOrb " + cur
-                + ". Your data is untouched.";
+            el.updateSub.textContent = "Running FolioOrb " + cur + ".";
             setSecondary("Try Again", function () { runCheck(true); });
             show(el.updateTertiary, true);
             show(el.updateReleasesLink, true);
@@ -352,7 +351,8 @@
         var hasRollback = rollbackInfo
             ? !!rollbackInfo.can_rollback
             : !!(settings && settings.rollback_point);
-        var busy = !!(state && WORKING[state.status]);
+        var busy = !!(state && (WORKING[state.status] || state.status === "rollback_pending"))
+            || !!(settings && settings.pending_db_restore);
         if (el.updateRestore) { el.updateRestore.disabled = !hasRollback || busy; }
     }
 
@@ -434,11 +434,20 @@
     }
 
     /* ------------------------------------------------------------ rollback */
+    function syncRestoreSettings() {
+        var choice = el.updateRollbackRestoreSettings;
+        if (!choice) { return; }
+        choice.disabled = !(el.updateRollbackRestoreData.checked
+            && rollbackInfo && rollbackInfo.can_restore_settings);
+        if (choice.disabled) { choice.checked = false; }
+    }
+
     function openRollbackConfirm() {
         rollbackMode = true;
         // Always start unchecked: restoring pre-update data must be a choice
         // made fresh each time, never carried over from an earlier Cancel.
         if (el.updateRollbackRestoreData) { el.updateRollbackRestoreData.checked = false; }
+        syncRestoreSettings();
         if (!sheetOpen) { open(); } else { renderRollbackConfirm(); }
     }
 
@@ -451,9 +460,8 @@
 
         var prev = (rollbackInfo && rollbackInfo.previous_version) || "the previous version";
         el.updateSheetTitle.textContent = "Restore FolioOrb " + prev;
-        el.updateSub.textContent = "A safety copy of your current data is saved first. Your "
-            + "holdings will be exactly as they are now unless you choose to restore the "
-            + "earlier snapshot too.";
+        el.updateSub.textContent = "FolioOrb saves a safety copy first. Leave both boxes unchecked "
+            + "to keep your current data and settings.";
         show(el.updateRollback, true);
         setPrimary("Restore Previous Version", doRollback);
         setSecondary("Cancel", function () { rollbackMode = false; render(); });
@@ -463,9 +471,18 @@
     function doRollback() {
         rollbackMode = false;
         var restore = !!(el.updateRollbackRestoreData && el.updateRollbackRestoreData.checked);
-        postJSON("/api/system/rollback", { restore_data: restore })
+        var choice = el.updateRollbackRestoreSettings;
+        var restoreSettings = !!(restore && choice && !choice.disabled && choice.checked);
+        el.updatePrimary.disabled = true;
+        postJSON("/api/system/rollback", { restore_data: restore, restore_settings: restoreSettings })
             .then(function (s) { state = s; render(); })
-            .catch(function () { showReleasesFallback(); });
+            .catch(function () {
+                show(el.updateRollback, false);
+                el.updateSheetTitle.textContent = "Rollback status unavailable";
+                el.updateSub.textContent = "Review Backup Vault before trying again.";
+                setPrimary(null); setSecondary("Close", close);
+            })
+            .finally(function () { el.updatePrimary.disabled = false; });
     }
 
     function toggleSetting(key, node) {
@@ -573,6 +590,7 @@
         el.updateRestore.addEventListener("click", function () {
             if (!el.updateRestore.disabled) { openRollbackConfirm(); }
         });
+        el.updateRollbackRestoreData.addEventListener("change", syncRestoreSettings);
 
         // Prime version + settings + any cached update state so the pill can
         // appear without opening the sheet.
@@ -590,10 +608,10 @@
                 el.navUpdateVersion.textContent = "v" + versionInfo.version;
             }
             refreshPassiveIndicators();
-            if (versionInfo && versionInfo.just_updated) {
+            if (versionInfo && (versionInfo.update_failed || versionInfo.restore_notice)) {
+                showUpdatedToast(versionInfo.version, versionInfo.update_failed, versionInfo.restore_notice);
+            } else if (versionInfo && versionInfo.just_updated) {
                 showUpdatedToast(versionInfo.version);
-            } else if (versionInfo && versionInfo.update_failed) {
-                showUpdatedToast(versionInfo.version, true);
             }
             // The desktop shell opens with ?rollback=1 after repeated failed
             // launches; surface the rollback offer immediately.
@@ -605,28 +623,35 @@
         });
     }
 
-    /* A calm, auto-dismissing confirmation on the first run after an update —
-       or, when `failed` is set, that the update couldn't be installed. */
-    function showUpdatedToast(version, failed) {
+    function showUpdatedToast(version, failed, restoreNotice) {
+        var notices = {
+            held: "Database restored. Settings could not be restored. Installer paused.",
+            failed: "Database restored. The previous installer could not start.",
+            pending: "Database restored. Installer launch unconfirmed.",
+            interrupted: "Restore interrupted. Check your data and settings.",
+            refused: "Restore stopped before replacing the database."
+        };
+        var warning = failed || restoreNotice;
         var toast = document.createElement("div");
-        toast.className = "fs-update-toast" + (failed ? " fs-update-toast--warn" : "");
+        toast.className = "fs-update-toast" + (warning ? " fs-update-toast--warn" : "");
         toast.setAttribute("role", "status");
 
         var mark = document.createElement("span");
         mark.className = "fs-update-toast-mark";
-        mark.textContent = failed ? "!" : "✓";
+        mark.textContent = warning ? "!" : "i";
 
         var body = document.createElement("div");
         var title = document.createElement("div");
         title.className = "fs-update-toast-title";
         title.textContent = failed
             ? "The update couldn't be installed"
-            : "Updated to FolioOrb " + version;
+            : "Running FolioOrb " + version;
         var sub = document.createElement("div");
         sub.className = "fs-update-toast-sub";
-        sub.textContent = failed
-            ? "You're still on FolioOrb " + version + " — your data is safe."
-            : "Your holdings are intact — backup verified.";
+        sub.textContent = failed ? "Running FolioOrb " + version + ". " : "";
+        if (restoreNotice) {
+            sub.textContent += (notices[restoreNotice] || "") + " Review Backup Vault.";
+        }
         body.appendChild(title);
         body.appendChild(sub);
         toast.appendChild(mark);

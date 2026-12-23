@@ -58,10 +58,7 @@ def test_the_endpoint_cache_still_coalesces_in_flight_callers():
     assert "cache.set(key, entry)" in body
 
 
-# ── 1. Sparkline history: two renders, one request ───────────────────────────
-#
-# renderPortfolioValueData runs for the cached payload and again for the live
-# one, and each pass asks for trend history.
+# ── 1. Sparkline history: one live render, one shared request ───────────────
 
 
 def test_trend_history_goes_through_the_shared_cache():
@@ -76,11 +73,16 @@ def test_a_refresh_drops_the_trend_entry_first():
     assert "PortfolioWorkspace.invalidate(TREND_HISTORY_URL_PREFIX)" in body
 
 
-def test_both_render_paths_still_share_one_loader():
-    # The duplicate is only collapsed because both paths call the same function.
-    assert DASHBOARD.count("renderPortfolioValueData(") >= 3  # def + 2 call sites
+def test_only_the_live_portfolio_load_can_request_holding_trends():
+    assert DASHBOARD.count("renderPortfolioValueData(") == 2  # definition and one live call
+    live = _fn(DASHBOARD, "async function loadPortfolioValue()")
+    assert "if (_portfolioValuePromise) return _portfolioValuePromise" in live
+    assert live.index('await PortfolioWorkspace.json("/api/portfolio/value")') < live.index(
+        "renderPortfolioValueData(data)"
+    )
+    assert "hydratePortfolioFromCache" not in DASHBOARD
     body = _fn(DASHBOARD, "function renderPortfolioValueData(data)")
-    assert "loadTrendData(tickers)" in body
+    assert body.count("loadTrendData(tickers)") == 1
 
 
 def test_registered_holding_panel_endpoints_use_their_fetch_factory():

@@ -135,6 +135,7 @@ def _day_snapshot(db: Session, portfolio_id: int = 1) -> tuple[dict, list[dict]]
         ),
         "valuation": {
             "data_quality": valuation.data_quality,
+            **valuation.cost_coverage,
             "missing_tickers": list(valuation.missing_tickers),
             "priced_position_count": valuation.priced_position_count,
             "expected_position_count": valuation.expected_position_count,
@@ -147,8 +148,8 @@ def _day_snapshot(db: Session, portfolio_id: int = 1) -> tuple[dict, list[dict]]
         "total_return": {
             "dollar": total_return_dollar,
             "pct": total_return_pct,
-            "unrealized": round(total_unrealized, 2),
-            "realized": round(realized, 2),
+            "unrealized": total_unrealized,
+            "realized": realized,
         },
         "best_today": {
             "ticker": best.get("ticker", ""),
@@ -163,7 +164,7 @@ def _day_snapshot(db: Session, portfolio_id: int = 1) -> tuple[dict, list[dict]]
                 "ticker": h["ticker"],
                 "allocation_pct": float(h.get("allocation_pct") or 0),
                 "day_change_pct": float(h.get("day_change_pct") or 0),
-                "total_return_pct": float(h.get("total_return_pct") or 0),
+                "total_return_pct": h.get("total_return_pct"),
             }
             for h in top_by_alloc
         ],
@@ -284,10 +285,13 @@ def _local_quality_response(
     data_quality = quality.get("data_quality", "unavailable")
     missing = list(quality.get("missing_tickers") or [])
     scope = f" {period_label}" if period_label else ""
+    missing_cost = quality.get("missing_cost_tickers") or quality.get("unknown_cost_trade_count")
     return {
         "mode": "local",
         "source": "data-unavailable" if data_quality == "unavailable" else "partial-data",
         "lead": (
+            f"Profit is unknown{scope}. Confirm missing average costs for holdings or sales."
+            if missing_cost else
             f"Live valuation is {data_quality}{scope}; "
             "unpriced positions are not being narrated as a complete Portfolio."
         ),
@@ -474,16 +478,27 @@ def build_fallback(snapshot: dict) -> dict:
     missing = list(quality.get("missing_tickers") or [])
     if data_quality != "complete":
         missing_text = ", ".join(missing) if missing else "current positions"
+        missing_cost = (
+            quality.get("missing_cost_tickers") or quality.get("unknown_cost_trade_count")
+        )
         return {
             "mode": "ai",
             "source": "data-unavailable" if data_quality == "unavailable" else "partial-data",
             "health": (
+                "Profit is unknown until average costs are confirmed."
+                if missing_cost else
                 "Live valuation is unavailable; no return narrative was generated."
                 if data_quality == "unavailable"
                 else "Live valuation is partial; return figures omit unpriced positions."
             ),
-            "drivers": [f"Missing current prices for: {missing_text}."],
-            "adjustments": ["Retry when market data is available before acting on this read."],
+            "drivers": [
+                "Some holdings or sales lack average costs."
+                if missing_cost else f"Missing current prices for: {missing_text}."
+            ],
+            "adjustments": [
+                "Save the missing average costs before reviewing profit."
+                if missing_cost else "Retry when market data is available before acting."
+            ],
             "quote": next_briefing_canned_quote(),
             "data_quality": data_quality,
             "missing_tickers": missing,

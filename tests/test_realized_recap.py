@@ -117,7 +117,11 @@ def test_zero_cost_basis_return_pct_is_none():
     recap = build_realized_recap(trades, year=2026)
     assert recap["summary"]["return_pct"] is None
     assert recap["by_ticker"][0]["return_pct"] is None
-    assert recap["summary"]["realized_gain"] == 500.0
+    assert recap["summary"]["realized_gain"] is None
+    assert recap["summary"]["proceeds"] == 500.0
+    assert recap["summary"]["cost_basis"] is None
+    assert recap["by_ticker"][0]["realized_gain"] is None
+    assert recap["best"] is None and recap["worst"] is None
 
 
 # ── Router: scoping, year param, 404 ────────────────────────────────────────────

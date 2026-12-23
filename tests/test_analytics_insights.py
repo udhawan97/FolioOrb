@@ -221,10 +221,32 @@ def test_analytics_insights_ai_serves_cache():
 
     with patch("app.services.analytics_insights.build_analytics_snapshot") as snap_mock, patch(
         "app.routers.ai.generate_analytics_insights"
-    ) as gen_mock:
+    ) as gen_mock, patch("app.services.portfolio_valuation.evaluate") as evaluate:
+        evaluate.return_value.data_quality = "complete"
         result = get_analytics_insights(mode="ai", force_refresh=False, db=db)
+        assert result["from_cache"] is True
+        assert result["insights"]["risk"] == _AI_INSIGHTS["risk"]
+        snap_mock.assert_not_called()
+        evaluate.return_value.data_quality = "partial"
+        snap_mock.return_value = {
+            **_FAKE_SNAPSHOT,
+            "valuation": {"data_quality": "partial", "missing_cost_tickers": ["OWN"]},
+        }
+        partial = get_analytics_insights(mode="ai", force_refresh=False, db=db)
+        assert partial["source"] == "local-fallback"
+        assert "unknown for OWN" in partial["insights"]["performance"]
+        gen_mock.assert_not_called()
 
-    assert result["from_cache"] is True
-    assert result["insights"]["risk"] == _AI_INSIGHTS["risk"]
-    snap_mock.assert_not_called()
-    gen_mock.assert_not_called()
+
+def test_partial_analytics_never_narrate_missing_profits_or_unmeasured_concentration():
+    snapshot = {
+        **_FAKE_SNAPSHOT,
+        "valuation": {"data_quality": "partial", "missing_cost_tickers": ["OWN"]},
+        "risk": {**_FAKE_SNAPSHOT["risk"], "concentration_hhi": None},
+        "performance": {**_FAKE_SNAPSHOT["performance"], "total_return_pct": None},
+    }
+    result = build_local_analytics_insights(snapshot)
+    assert "Save a positive average cost in Manage" in result["insights"]["performance"]
+    assert "unknown for OWN" in result["widget_insights"]["total-return"]
+    assert "unavailable" in result["insights"]["risk"]
+    assert "unavailable" in result["widget_insights"]["concentration"]["insight"]

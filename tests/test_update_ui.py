@@ -29,6 +29,8 @@ def test_update_markup_present():
         'id="update-secondary"', 'id="update-skip"', 'id="update-restore"',
         'id="update-pref-auto"', 'id="update-pref-notify"',
         'id="update-rollback"', 'id="update-rollback-restore-data"',
+        'id="update-rollback-restore-settings"', 'id="update-rollback-settings-note"',
+        'reactivate an old Anthropic API key',
     ):
         assert marker in html, marker
 

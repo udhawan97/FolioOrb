@@ -205,11 +205,11 @@
                     </div>
                     <div class="hud-popover-body">
                         <div class="hud-popover-row">
-                            <span class="hud-popover-row-icon" id="hud-sync-icon"><i class="bi bi-check-circle-fill"></i></span>
+                            <span class="hud-popover-row-icon" id="hud-sync-icon"><i class="bi bi-hourglass-split"></i></span>
                             <div>
                                 <div class="hud-popover-row-label">Last synced</div>
                                 <div class="hud-popover-row-value" id="hud-pop-updated">—</div>
-                                <div class="hud-popover-row-sub" id="hud-pop-sync-sub">Prices, P&amp;L and holdings pulled from market data</div>
+                                <div class="hud-popover-row-sub" id="hud-pop-sync-sub">Loading portfolio data…</div>
                             </div>
                         </div>
                         <div class="hud-popover-divider"></div>
@@ -539,7 +539,7 @@
                                  onclick="openManageFromCard()" title="Click to manage holdings"
                                  tabindex="0" role="button">
                                 <i class="bi bi-briefcase hero-pill-icon" aria-hidden="true"></i>
-                                <span class="hero-pill-num" id="holding-count">10</span>
+                                <span class="hero-pill-num" id="holding-count">—</span>
                                 <span class="hero-pill-text">Holdings</span>
                                 <button class="tip-trigger" onclick="event.stopPropagation()"
                                     data-tip-title="Active Holdings"
@@ -2415,7 +2415,12 @@
                     <input type="checkbox" id="update-rollback-restore-data">
                     <span>Also restore my data from before the update</span>
                 </label>
-                <div class="fs-update-rollback-note">A copy of today's data is saved first, so nothing is lost either way.</div>
+                <label class="fs-update-rollback-choice">
+                    <input type="checkbox" id="update-rollback-restore-settings" disabled
+                           aria-describedby="update-rollback-settings-note">
+                    <span>Also restore my saved settings from before the update</span>
+                </label>
+                <div class="fs-update-rollback-note" id="update-rollback-settings-note">Keep this unchecked to keep current settings. Restoring settings replaces the local .env file and can reactivate an old Anthropic API key on a later launch.</div>
             </div>
 
             <div class="fs-update-actions" id="update-actions">
@@ -2890,7 +2895,7 @@
                                     Avg cost
                                 </span>
                                 <input type="number" class="form-control form-control-sm"
-                                    id="new-avgcost" placeholder="Optional" min="0.01" step="0.01">
+                                    id="new-avgcost" placeholder="Optional" min="0" step="any">
                             </label>
                         </div>
                         <div class="manage-add-actions">
@@ -3133,6 +3138,12 @@
                                    id="manage-holdings-search" placeholder="Filter by ticker…"
                                    autocomplete="off" spellcheck="false" aria-label="Filter holdings by ticker">
                         </div>
+                    </div>
+                    <div id="manage-holdings-error" class="mb-2 small" hidden>
+                        <p id="manage-holdings-error-message" class="mb-1 text-warning" role="alert"></p>
+                        <button id="manage-holdings-retry" type="button" class="btn btn-sm btn-outline-secondary">
+                            Retry loading holdings
+                        </button>
                     </div>
                     <div class="manage-holdings-list" id="manage-holdings-list" role="list"></div>
                     <div class="manage-holdings-empty" id="manage-holdings-empty" hidden>

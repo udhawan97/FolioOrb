@@ -126,8 +126,9 @@ python packaging/pyinstaller/fix_macos_bundle_symlinks.py dist
 	<TabItem label="Windows .exe">
 	```powershell
 	choco install innosetup -y
+	$appVersion = python -c "from app.version import __version__; print(__version__)"
 	& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
-	  /DMyAppVersion=5.16.1 `
+	  /DMyAppVersion=$appVersion `
 	  /DMyOutputName=FolioOrb-Windows-x64-local-Setup `
 	  packaging\windows\installer.iss
 	```

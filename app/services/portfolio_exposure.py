@@ -4,6 +4,7 @@ No network calls; uses holding_intelligence static/live metadata × allocation %
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from app.services.holding_intelligence import get_holding_intelligence
@@ -197,10 +198,14 @@ def build_portfolio_exposure(
     Each holding dict: {ticker, allocation_pct, is_watchlist?}
     """
     quotes = quotes or {}
+    owned = [item for item in holdings if not item.get("is_watchlist")]
+    complete = bool(owned) and all(
+        isinstance(item.get("allocation_pct"), (float, int))
+        and math.isfinite(item["allocation_pct"]) and 0 <= item["allocation_pct"] <= 100
+        for item in owned
+    )
     enriched: list[dict] = []
-    for item in holdings:
-        if item.get("is_watchlist"):
-            continue
+    for item in owned if complete else ():
         ticker = str(item.get("ticker") or "").upper()
         alloc = float(item.get("allocation_pct") or 0)
         if alloc <= 0:
@@ -248,7 +253,8 @@ def build_portfolio_exposure(
         "country_exposure": country_exposure[:12],
         "theme_overlap": theme_overlap,
         "duplicate_flags": duplicate_flags,
-        "concentration_hhi": hhi,
+        "allocation_complete": complete,
+        "concentration_hhi": hhi if complete else None,
         "flags": flags,
         "holding_count": len(enriched),
         "holding_sector_contributions": holding_sector_contributions,
@@ -260,7 +266,7 @@ def exposure_context_for_ticker(
     ticker: str,
 ) -> dict | None:
     """Return per-ticker exposure context when book overlap is relevant."""
-    if not portfolio_exposure:
+    if not portfolio_exposure or portfolio_exposure.get("allocation_complete") is False:
         return None
 
     themes = portfolio_exposure.get("theme_overlap") or []

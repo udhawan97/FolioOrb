@@ -133,7 +133,7 @@ class TestBuildSnapshot:
         assert snapshot["hhi_band"] == "very high"
         assert [h["t"] for h in snapshot["holdings"]] == ["AAPL", "MSFT"]
         assert snapshot["holdings"][0]["ret_pct"] == 80.0
-        assert snapshot["holdings"][1]["ret_pct"] == 0
+        assert snapshot["holdings"][1]["ret_pct"] is None
         assert snapshot["exposure"]["top_sectors"] == [{"s": "Technology", "w": 80.0}]
         assert snapshot["exposure"]["top_countries"] == [{"c": "US", "w": 100.0}]
         assert snapshot["risk"] == {"beta": 1.1, "beta_label": "Market pace", "vol_pct": 16.0}
@@ -328,3 +328,18 @@ class TestBuildFallback:
         assert result["allocation_complete"] is False
         assert "largest position" not in result["best_return_note"]
         assert "concentration is unavailable" in result["best_return_note"]
+
+
+def test_missing_cost_withholds_action_plan_return_and_prompts_for_correction(monkeypatch):
+    _valuation(
+        monkeypatch,
+        data_quality="partial",
+        cost_coverage={"missing_cost_tickers": ["MSFT"], "unknown_cost_trade_count": 0},
+    )
+    scan = _scan()
+    snapshot = action_plan.build_snapshot(None, scan)
+    assert snapshot["holdings"][1]["ret_pct"] is None
+    assert not snapshot["allocation_complete"]
+    plan = action_plan.build_fallback(scan, snapshot)
+    assert "positive average cost in Manage for MSFT" in plan["thesis"]
+    assert "returns need" in plan["best_return_note"]

@@ -22,6 +22,7 @@ from app.services import (
     portfolio_valuation,
     write_serialization,
 )
+from app.services.cost_basis import has_average_cost, usd_amount
 from app.services.stock_service import get_stock_data
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,8 @@ class RealizedSaleLedger:
             return None
 
         basis = float(holding.avg_cost or 0.0)
+        if not has_average_cost(basis):
+            raise FinancialArithmeticError("Save a positive average cost before recording a sale.")
         if sale_price is not None:
             try:
                 price = float(sale_price)
@@ -147,8 +150,8 @@ class RealizedSaleLedger:
             sale_currency = financial_currency.REPORTING_CURRENCY
             sale_price_source = SALE_SOURCE_MARKET_QUOTE
 
-        stored_price = round(price, 2)
-        stored_basis = round(basis, 2)
+        stored_price = usd_amount(price)
+        stored_basis = usd_amount(basis)
         gain = (stored_price - stored_basis) * sold
         if not all(math.isfinite(value) for value in (
             sold * stored_price, sold * stored_basis, gain,
@@ -168,19 +171,7 @@ class RealizedSaleLedger:
         )
         if sale_date:
             trade.created_at = self._noon(sale_date)
-        performance = portfolio_valuation.load_performance(
-            self.db, self.portfolio_id, trade_limit=0
-        )
-        previous = performance.realized_by_ticker.get(str(holding.ticker), {})
-        portfolio_valuation.require_finite_amounts(
-            performance.realized_gain + gain,
-            sum(item["cost_basis"] for item in performance.realized_by_ticker.values())
-            + sold * stored_basis,
-            previous.get("shares_sold", 0.0) + sold,
-            previous.get("sale_proceeds", 0.0) + sold * stored_price,
-            previous.get("cost_basis", 0.0) + sold * stored_basis,
-            previous.get("realized_gain", 0.0) + gain,
-        )
+        portfolio_valuation.validate_pending_sale(self.db, trade)
         self.db.add(trade)
         return trade
 
@@ -273,14 +264,18 @@ class RealizedSaleLedger:
             if changes.shares_sold is not None:
                 trade.shares_sold = changes.shares_sold
             if changes.sale_price is not None:
-                trade.sale_price = round(changes.sale_price, 2)
+                trade.sale_price = usd_amount(changes.sale_price)
                 # The existing field is explicitly dollar-labelled at the API/UI
                 # boundary, so this correction creates new, user-supplied USD
                 # provenance rather than guessing the meaning of a legacy value.
                 trade.sale_currency = financial_currency.REPORTING_CURRENCY
                 trade.sale_price_source = SALE_SOURCE_MANUAL_ENTRY
             if changes.avg_cost is not None:
-                trade.avg_cost = round(changes.avg_cost, 2)
+                trade.avg_cost = usd_amount(changes.avg_cost)
+            if not has_average_cost(trade.avg_cost):
+                raise FinancialArithmeticError(
+                    "Enter a positive average cost to correct this sale."
+                )
             if changes.sale_date is not None:
                 trade.created_at = self._noon(changes.sale_date)
             trade.realized_gain = round(

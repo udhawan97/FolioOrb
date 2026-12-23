@@ -10,14 +10,15 @@ asserted at the source level (the pattern used by tests/test_desktop_exit.py).
 """
 import importlib.util
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from app import database as app_database
-from app.services import review_bundle
+from app import database as app_database, paths
+from app.services import backup_service, review_bundle
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -130,6 +131,111 @@ def test_desktop_exposes_save_bridge():
     assert "SAVE_DIALOG" in src
     # The bridge is useless unless it's actually handed to the window.
     assert "js_api=_NativeBridge()" in src
+
+
+def _database_fixture(path, ticker):
+    connection = sqlite3.connect(str(path))
+    try:
+        connection.execute("CREATE TABLE holdings (ticker TEXT)")
+        connection.execute("INSERT INTO holdings VALUES (?)", (ticker,))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+@pytest.fixture
+def backup_export(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "data_dir", lambda: tmp_path)
+    live = tmp_path / "portfolio.db"
+    monkeypatch.setattr(backup_service, "live_db_path", lambda: live)
+    source = backup_service.backups_dir() / "manual.db"
+    _database_fixture(live, "CURRENT")
+    _database_fixture(source, "SAVED")
+    window = SimpleNamespace(create_file_dialog=None)
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(
+        SAVE_DIALOG="save", active_window=lambda: window,
+    ))
+    return live, source, window
+
+
+@pytest.mark.parametrize("fault", ["success", "cancel", "partial", "truncated", "replace", "swap"])
+def test_desktop_backup_export_stages_verified_private_copy(
+    backup_export, tmp_path, monkeypatch, fault,  # pylint: disable=redefined-outer-name
+):
+    _, source, window = backup_export
+    destination = tmp_path / "chosen.db"
+    _database_fixture(destination, "EXISTING")
+    original = destination.read_bytes()
+    chosen = source.read_bytes()
+
+    def dialog(_kind, *, save_filename):
+        assert save_filename == source.name
+        if fault == "swap":
+            source.unlink()
+            _database_fixture(source, "DIFFERENT")
+        return None if fault == "cancel" else (str(destination),)
+
+    def partial(_source, target):
+        target.write(b"partial")
+        if fault == "partial":
+            raise OSError("fixture disk full")
+
+    def refuse_replace(_source, _target):
+        raise OSError("fixture replace failure")
+
+    window.create_file_dialog = dialog
+    if fault == "replace":
+        monkeypatch.setattr(desktop_main.os, "replace", refuse_replace)
+    elif fault in ("partial", "truncated"):
+        monkeypatch.setattr(desktop_main.shutil, "copyfileobj", partial)
+    result = desktop_main._NativeBridge().export_backup(source.name)
+    assert not list(tmp_path.glob(".*.tmp"))
+    if fault == "success":
+        assert result == {"saved": True, "path": str(destination)}
+        assert destination.read_bytes() == chosen
+        assert backup_service.verify_vault_backup(destination)
+        if os.name != "nt":
+            assert destination.stat().st_mode & 0o777 == 0o600
+    else:
+        assert result["saved"] is False
+        assert ("error" in result) is (fault != "cancel")
+        assert destination.read_bytes() == original
+
+
+@pytest.mark.parametrize("alias", [
+    "source", "live", "symlink", "hardlink", "-wal", "-shm", "-journal",
+    ".restore-in-progress", "wal_alias", "source_alias",
+])
+def test_desktop_backup_export_respects_database_and_sidecars(
+    backup_export, tmp_path, alias,  # pylint: disable=redefined-outer-name
+):
+    live, source, window = backup_export
+    destination = tmp_path / "alias.db"
+    if alias == "source":
+        destination = source
+    elif alias == "live":
+        destination = live
+    elif alias in ("symlink", "hardlink", "wal_alias", "source_alias"):
+        target = source if alias == "source_alias" else live
+        if alias == "wal_alias":
+            target = Path(f"{live}-wal")
+            target.write_bytes(b"wal sentinel")
+        try:
+            if alias == "symlink":
+                destination.symlink_to(target)
+            else:
+                os.link(target, destination)
+        except OSError:
+            pytest.skip("Filesystem does not support this alias")
+    else:
+        destination = Path(f"{live}{alias}")
+
+    window.create_file_dialog = lambda *args, **kwargs: str(destination)
+    before = destination.read_bytes() if destination.exists() else None
+    result = desktop_main._NativeBridge().export_backup(source.name)
+    assert result["saved"] is False
+    assert (destination.read_bytes() if destination.exists() else None) == before
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 class _FakeSessionContext:

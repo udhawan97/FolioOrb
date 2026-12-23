@@ -195,6 +195,7 @@ _launch: dict[str, Any] = {
     # True on the first start after a macOS in-app update swap failed and the old
     # bundle was relaunched — the UI shows a "couldn't install" reassurance.
     "update_failed": False,
+    "restore_notice": None,
 }
 
 
@@ -213,8 +214,9 @@ def note_launch() -> dict[str, Any]:
         if last and last != __version__:
             _launch["just_updated"] = True
             _launch["previous_version"] = last
-        if last != __version__:
-            app_settings.save_settings({"last_seen_version": __version__})
+        _launch["restore_notice"] = stored.get("restore_notice")
+        if last != __version__ or _launch["restore_notice"]:
+            app_settings.save_settings({"last_seen_version": __version__, "restore_notice": None})
     except Exception as exc:  # pylint: disable=broad-except
         logger.debug("note_launch failed: %s", type(exc).__name__)
     try:
@@ -223,6 +225,7 @@ def note_launch() -> dict[str, Any]:
 
             if macos_updater.consume_failed_marker():
                 _launch["update_failed"] = True
+                _launch["just_updated"] = False
     except Exception as exc:  # pylint: disable=broad-except
         logger.debug("macOS update-marker check failed: %s", type(exc).__name__)
     return dict(_launch)
@@ -591,4 +594,5 @@ def _reset_for_tests() -> None:
     with _state_lock:
         globals()["_state"] = _State()
     _scheduler["started"] = False
-    _launch.update({"just_updated": False, "previous_version": None, "update_failed": False})
+    _launch.update({"just_updated": False, "previous_version": None,
+                    "update_failed": False, "restore_notice": None})

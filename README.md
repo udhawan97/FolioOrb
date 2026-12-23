@@ -75,13 +75,16 @@ In **Manage → Import CSV**, choose **Preview CSV…** to inspect up to 200 tem
 without saving. Review the proposed persisted values, duplicates and errors, then choose
 **Confirm N additions** to save exactly the reviewed valid rows together. Invalid/skipped
 rows stay excluded. A changed portfolio or expired preview requires a fresh review; a busy
-database permits an explicit retry. Cost 0 means unknown cost, and unset thesis cadence is
-shown explicitly.
+database permits an explicit retry. A blank or zero average cost means the cost is unknown.
+FolioOrb can still show a priced holding’s value, but it cannot establish the profit.
+Save a positive average cost in **Manage** before selling or adding shares to that position.
+Existing trades keep their original records.
 
 If the response is lost, do not repeat the import. **Refresh and compare reviewed rows**
 compares every persisted field with the original CSV. After a reload, choose that same file
-again. Inspect the comparison and acknowledge it before **Start a fresh preview**. Matching
-records do not prove this request created them. Closing never undoes a committed import.
+again. Inspect the comparison and acknowledge it before **Start a fresh preview**. The dashboard
+refreshes after acknowledgement. Matching records do not prove this request created them.
+Closing never undoes a committed import.
 Recovery metadata stays in the same tab session; tokens, files and raw holdings values are
 not stored there. This does not promise exactly-once execution across crashes.
 
@@ -203,11 +206,13 @@ See [Updating](https://udhawan97.github.io/FolioOrb/updating/),
 [Review Orbit](https://udhawan97.github.io/FolioOrb/dashboard/review-orbit/), and
 [Troubleshooting](https://udhawan97.github.io/FolioOrb/troubleshooting/) for the complete workflows.
 
-**Source candidate, proposed for the next release:** saved holdings remain visible when quotes
+**v5.17.0 source candidate.** Saved holdings remain visible when quotes
 fail. Incomplete valuation shows a labelled known USD subtotal and withholds whole-portfolio
 returns and allocation comparisons. Foreign rows keep their native currency; no FX conversion
 is performed. Review Packs preserve unknown values and count every eligible sale in the period.
-See [proposed release notes](RELEASE_NOTES.md).
+A queued database restore is tied to the selected backup and destination. Rollback keeps
+your current provider settings by default. Choosing to restore settings separately can bring
+back an older key, including one you disconnected. See the [proposed release notes](RELEASE_NOTES.md).
 
 ## Limitations worth knowing
 

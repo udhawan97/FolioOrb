@@ -37,7 +37,7 @@ const AnalyticsCharts = (() => {
     let _moduleInsightsCache = { ai: null, local: null };
     let _moduleInsightsLoading = false;
     let _aiModuleInsightsLoading = false;
-    let _portfolioExposureCache = null;
+    let exposureGeneration = 0;
 
     // Sector tilt live-selection state
     let _sectorTiltFull = [];
@@ -57,22 +57,16 @@ const AnalyticsCharts = (() => {
     const BENCHMARK_COMPARISON_URL = "/api/portfolio/benchmark-comparison";
     const ANALYTICS_INSIGHTS_LOCAL_URL = "/api/ai/analytics-insights?mode=local";
 
-    // Three panes here want this payload and so does the dashboard snapshot.
-    // PortfolioWorkspace is the shared layer: concurrent callers await one in-flight
-    // request and later ones get the settled payload. The local copy above it
-    // stays because the dashboard may have already put a fresher payload in
-    // cachedPortfolioExposure (it arrives on the verdict response too), and that
-    // one wins over a fetch of our own.
-    async function fetchPortfolioExposure({ refresh = false } = {}) {
-        if (!refresh && _portfolioExposureCache) return _portfolioExposureCache;
-        if (!refresh && typeof cachedPortfolioExposure !== "undefined" && cachedPortfolioExposure) {
-            _portfolioExposureCache = cachedPortfolioExposure;
-            return cachedPortfolioExposure;
-        }
-        const url = exposureUrl();
-        if (refresh) PortfolioWorkspace.invalidate(url);
-        _portfolioExposureCache = await PortfolioWorkspace.cached(url);
-        return _portfolioExposureCache;
+    // The dashboard and analytics share the workspace request. A separate
+    // decoded copy could survive a refresh after prices became unavailable.
+    function pricesIncomplete() {
+        return typeof hasCompletePrices === "function" && !hasCompletePrices();
+    }
+
+    async function fetchPortfolioExposure() {
+        if (pricesIncomplete()) return { allocation_complete: false };
+        const data = await PortfolioWorkspace.cached(exposureUrl());
+        return pricesIncomplete() ? { allocation_complete: false } : data;
     }
     const MODULE_LABELS = {
         performance: "Performance",
@@ -111,6 +105,23 @@ const AnalyticsCharts = (() => {
     function showEmpty(id, on) {
         const el = $(id);
         if (el) el.style.display = on ? "" : "none";
+    }
+
+    function showAllocationUnavailable(id, incomplete = pricesIncomplete(), failed = false) {
+        const el = $(id);
+        if (!el) return;
+        const title = el.querySelector(".perf-callout-title");
+        const body = el.querySelector(".perf-callout-body");
+        if (title && body) {
+            title.dataset.original ??= title.textContent;
+            body.dataset.original ??= body.textContent;
+            title.textContent = incomplete ? "Portfolio weights unavailable"
+                : failed ? "Could not load this chart" : title.dataset.original;
+            body.textContent = incomplete
+                ? "Every owned position needs a usable USD price."
+                : failed ? "Refresh to try again." : body.dataset.original;
+        }
+        showEmpty(id, true);
     }
 
     function actionColor(action) {
@@ -285,6 +296,8 @@ const AnalyticsCharts = (() => {
     }
 
     function widgetInsightMode() {
+        if (typeof portfolioCoverageComplete === "function" && !portfolioCoverageComplete()) return "local";
+        if (["partial", "unavailable"].includes(_moduleInsightsCache.local?.data_quality)) return "local";
         const claudeOffline = typeof _isClaudeApiLive !== "undefined"
             && (_isClaudeApiLive === false || _forcedLocalMode);
         const local = typeof isLocalIntelligenceMode === "function" && isLocalIntelligenceMode();
@@ -347,6 +360,7 @@ const AnalyticsCharts = (() => {
     }
 
     async function loadWidgetInsights(forceRefresh = false) {
+        const generation = exposureGeneration;
         if (_moduleInsightsCache.local && !forceRefresh) {
             applyWidgetInsights();
             if (widgetInsightMode() === "ai") {
@@ -364,7 +378,9 @@ const AnalyticsCharts = (() => {
             // second identical request, so the shared endpoint cache backs it up.
             // Forcing still refetches — it drops the entry first.
             if (forceRefresh) PortfolioWorkspace.invalidate(ANALYTICS_INSIGHTS_LOCAL_URL);
-            _moduleInsightsCache.local = await PortfolioWorkspace.cached(ANALYTICS_INSIGHTS_LOCAL_URL);
+            const data = await PortfolioWorkspace.cached(ANALYTICS_INSIGHTS_LOCAL_URL);
+            if (generation !== exposureGeneration) return;
+            _moduleInsightsCache.local = data;
             applyWidgetInsights();
             if (widgetInsightMode() === "ai") {
                 void loadAiWidgetInsights(false);
@@ -377,7 +393,8 @@ const AnalyticsCharts = (() => {
     }
 
     async function loadAiWidgetInsights(forceRefresh = false) {
-        if (typeof isLocalIntelligenceMode === "function" && isLocalIntelligenceMode()) return;
+        if (widgetInsightMode() !== "ai") return;
+        const generation = exposureGeneration;
         if (_moduleInsightsCache.ai && !forceRefresh) {
             applyWidgetInsights();
             return;
@@ -394,6 +411,7 @@ const AnalyticsCharts = (() => {
             const params = new URLSearchParams({ mode: "ai" });
             if (forceRefresh) params.set("force_refresh", "true");
             const payload = await PortfolioWorkspace.json(`/api/ai/analytics-insights?${params}`);
+            if (generation !== exposureGeneration) return;
             if (payload?.source === "claude") {
                 _moduleInsightsCache.ai = payload;
             } else {
@@ -513,8 +531,8 @@ const AnalyticsCharts = (() => {
     }
 
     async function loadSignalsPane() {
-        await loadContributionChart();
         await Promise.all([
+            loadContributionChart(),
             loadSignalsBundle(),
             loadConvictionGaps(),
             loadConfidenceSpectrum(),
@@ -537,7 +555,20 @@ const AnalyticsCharts = (() => {
         return { low: "Well spread", medium: "Moderate", high: "Concentrated" }[band] || band;
     }
 
+    function clearPortfolioOutlook() {
+        const root = $("portfolio-outlook");
+        if (root) {
+            root.hidden = true;
+            root.style.display = "none";
+        }
+        for (const id of ["verdict-mix-bar", "verdict-mix-legend", "verdict-mix-stats", "portfolio-outlook-quip"]) {
+            $(id)?.replaceChildren();
+        }
+    }
+
     async function loadSignalsBundle() {
+        const generation = exposureGeneration;
+        clearPortfolioOutlook();
         showLoading("signal-board-loading", true);
         showLoading("portfolio-outlook-loading", true);
         showEmpty("signal-board-empty", false);
@@ -545,15 +576,21 @@ const AnalyticsCharts = (() => {
 
         try {
             const data = await PortfolioWorkspace.json(analyticsSignalsUrl());
+            if (generation !== exposureGeneration) return;
             renderSignalBoard(data);
             renderPortfolioOutlook(data);
         } catch (err) {
+            if (generation !== exposureGeneration) return;
             console.warn("Signals bundle failed:", err);
-            showEmpty("signal-board-empty", true);
-            showEmpty("portfolio-outlook-empty", true);
+            clearPortfolioOutlook();
+            $("signal-board-grid")?.replaceChildren();
+            showAllocationUnavailable("signal-board-empty", false, true);
+            showAllocationUnavailable("portfolio-outlook-empty", pricesIncomplete(), true);
         } finally {
-            showLoading("signal-board-loading", false);
-            showLoading("portfolio-outlook-loading", false);
+            if (generation === exposureGeneration) {
+                showLoading("signal-board-loading", false);
+                showLoading("portfolio-outlook-loading", false);
+            }
         }
     }
 
@@ -564,25 +601,54 @@ const AnalyticsCharts = (() => {
         ]);
     }
 
-    async function loadRiskRewardChart() {
-        showLoading("risk-reward-loading", true);
-        showEmpty("risk-reward-empty", false);
+    // Clear the previous estimate before fetching so a resize cannot redraw
+    // stale weights while the current valuation is pending or incomplete.
+    async function loadWeightedChart(id, clear, read, render) {
+        const generation = exposureGeneration;
+        const empty = `${id}-empty`;
+        const loading = `${id}-loading`;
+        clear();
+        showLoading(loading, true);
+        showEmpty(empty, false);
         try {
+            const data = pricesIncomplete() ? null : await read();
+            if (generation !== exposureGeneration) return;
+            if (!data?.has_data || pricesIncomplete()) {
+                showAllocationUnavailable(empty);
+                return;
+            }
+            render(data);
+        } catch (err) {
+            if (generation !== exposureGeneration) return;
+            console.warn(`${id} chart failed:`, err);
+            clear();
+            showAllocationUnavailable(empty, pricesIncomplete(), true);
+        } finally {
+            if (generation === exposureGeneration) showLoading(loading, false);
+        }
+    }
+
+    function clearRiskReward() {
+        riskRewardChart?.destroy();
+        riskRewardChart = null;
+    }
+
+    function loadRiskRewardChart() {
+        return loadWeightedChart("risk-reward", clearRiskReward, async () => {
             const [riskRes, sigRes] = await Promise.all([
                 PortfolioWorkspace.response("/api/portfolio/risk-metrics"),
                 PortfolioWorkspace.response(analyticsSignalsUrl()),
             ]);
             const data = await riskRes.json();
             const sigData = sigRes.ok ? await sigRes.json() : {};
-            const signals = sigData.signals || {};
-
-            if (!data.has_data) {
-                showEmpty("risk-reward-empty", true);
-                riskRewardChart?.destroy();
-                riskRewardChart = null;
+            return { ...data, signals: sigData.signals || {} };
+        }, data => {
+            if (data.holdings.some(h => !Number.isFinite(h.allocation_pct))) {
+                showAllocationUnavailable("risk-reward-empty", true);
                 return;
             }
 
+            const signals = data.signals;
             data.holdings.forEach(h => {
                 if (!h.action && signals[h.ticker]) h.action = signals[h.ticker].action;
             });
@@ -620,7 +686,6 @@ const AnalyticsCharts = (() => {
                 });
             }
 
-            riskRewardChart?.destroy();
             riskRewardChart = new Chart(ctx, {
                 type: "bubble",
                 data: {
@@ -680,12 +745,7 @@ const AnalyticsCharts = (() => {
                     },
                 },
             });
-        } catch (err) {
-            console.warn("Risk/reward chart failed:", err);
-            showEmpty("risk-reward-empty", true);
-        } finally {
-            showLoading("risk-reward-loading", false);
-        }
+        });
     }
 
     function corrPlainLabel(value) {
@@ -1220,16 +1280,20 @@ const AnalyticsCharts = (() => {
     }
 
     async function loadConcentrationGauge() {
+        const generation = exposureGeneration;
+        _gaugeReady = false;
+        _lastConcentrationSectors = [];
+        clearRiskLens("concentration-lens");
         showLoading("concentration-loading", true);
         showEmpty("concentration-empty", false);
         try {
             const data = await fetchPortfolioExposure();
-            const hhi = data.concentration_hhi ?? 0;
+            if (generation !== exposureGeneration) return;
+            const hhi = data.concentration_hhi;
             const sectors = data.sector_exposure || [];
 
-            if (!sectors.length) {
-                showEmpty("concentration-empty", true);
-                clearRiskLens("concentration-lens");
+            if (data.allocation_complete === false || !sectors.length || !Number.isFinite(hhi)) {
+                showAllocationUnavailable("concentration-empty", data.allocation_complete === false);
                 return;
             }
 
@@ -1238,11 +1302,12 @@ const AnalyticsCharts = (() => {
             _lastHhi = hhi;
             _gaugeReady = true;
         } catch (err) {
+            if (generation !== exposureGeneration) return;
             console.warn("Concentration gauge failed:", err);
             showEmpty("concentration-empty", true);
             clearRiskLens("concentration-lens");
         } finally {
-            showLoading("concentration-loading", false);
+            if (generation === exposureGeneration) showLoading("concentration-loading", false);
         }
     }
 
@@ -1510,7 +1575,7 @@ const AnalyticsCharts = (() => {
     }
 
     function betaLaymanNote(beta) {
-        const b = Number(beta) || 1;
+        const b = Number(beta);
         const marketMove = (b * 1).toFixed(1);
         if (b < 0.85) {
             return `If the S&P 500 moves 1% in a day, your portfolio has tended to move about ${marketMove}% — quieter than the market.`;
@@ -1583,47 +1648,51 @@ const AnalyticsCharts = (() => {
         });
     }
 
-    async function loadBetaGauge() {
-        showLoading("beta-loading", true);
-        showEmpty("beta-empty", false);
-        try {
-            const res = await PortfolioWorkspace.response("/api/portfolio/beta");
-            const data = await res.json();
-            if (!data.has_data) {
-                showEmpty("beta-empty", true);
-                clearRiskLens("beta-lens");
+    function clearBetaGauge() {
+        _betaGaugeReady = false;
+        clearRiskLens("beta-lens");
+        $("beta-layman-note")?.replaceChildren();
+    }
+
+    function loadBetaGauge() {
+        const read = () => PortfolioWorkspace.json("/api/portfolio/beta");
+        return loadWeightedChart("beta", clearBetaGauge, read, data => {
+            const beta = data.beta;
+            if (!Number.isFinite(beta)) {
+                showAllocationUnavailable("beta-empty");
                 return;
             }
-            const beta = Number(data.beta) || 1;
             const layman = $("beta-layman-note");
             if (layman) layman.textContent = betaLaymanNote(beta);
             drawBetaGauge(beta);
             _lastBeta = beta;
             _betaGaugeReady = true;
-        } catch (err) {
-            console.warn("Beta gauge failed:", err);
-            showEmpty("beta-empty", true);
-            clearRiskLens("beta-lens");
-        } finally {
-            showLoading("beta-loading", false);
+        });
+    }
+
+    function clearRollingVol() {
+        rollingVolChart?.destroy();
+        rollingVolChart = null;
+        $("rolling-vol-summary")?.setAttribute("hidden", "");
+        $("rolling-vol-badge")?.replaceChildren();
+        $("rolling-vol-trend")?.replaceChildren();
+        $("rolling-vol-layman")?.replaceChildren();
+        const zones = $("rolling-vol-zones");
+        if (zones) {
+            zones.hidden = true;
+            zones.querySelectorAll(".vol-zone").forEach(el => el.classList.remove("is-active"));
         }
     }
 
-    async function loadRollingVolChart() {
-        showLoading("rolling-vol-loading", true);
-        showEmpty("rolling-vol-empty", false);
-        try {
-            const res = await PortfolioWorkspace.response("/api/portfolio/rolling-volatility");
-            const data = await res.json();
-            if (!data.has_data) {
-                showEmpty("rolling-vol-empty", true);
-                $("rolling-vol-summary")?.setAttribute("hidden", "");
-                rollingVolChart?.destroy();
-                rollingVolChart = null;
+    function loadRollingVolChart() {
+        const read = () => PortfolioWorkspace.json("/api/portfolio/rolling-volatility");
+        return loadWeightedChart("rolling-vol", clearRollingVol, read, data => {
+            const current = data.current_vol_pct;
+            if (!Number.isFinite(current) || !data.series?.length) {
+                showAllocationUnavailable("rolling-vol-empty");
                 return;
             }
 
-            const current = Number(data.current_vol_pct) || 0;
             const level = volLevel(current);
             const series = data.series || [];
             const prior = series.length >= 20 ? Number(series[series.length - 20].vol_pct) : null;
@@ -1653,6 +1722,7 @@ const AnalyticsCharts = (() => {
                 }
             }
             if (layman) layman.innerHTML = volLaymanNote(current, level);
+            if (zones) zones.hidden = false;
             zones?.querySelectorAll(".vol-zone").forEach(el => {
                 el.classList.toggle("is-active", el.classList.contains(`vol-zone--${level.key}`));
             });
@@ -1667,7 +1737,6 @@ const AnalyticsCharts = (() => {
             const calmLine = token("--accent-green", "#30d158");
             const typicalLine = token("--accent-cyan", "#64d2ff");
 
-            rollingVolChart?.destroy();
             rollingVolChart = new Chart(ctx, {
                 type: "line",
                 data: {
@@ -1738,12 +1807,7 @@ const AnalyticsCharts = (() => {
                     },
                 },
             });
-        } catch (err) {
-            console.warn("Rolling vol failed:", err);
-            showEmpty("rolling-vol-empty", true);
-        } finally {
-            showLoading("rolling-vol-loading", false);
-        }
+        });
     }
 
     function _buildSectorTiltListHTML(rows, maxTilt, esc, portLabel) {
@@ -1990,27 +2054,31 @@ const AnalyticsCharts = (() => {
     }
 
     async function loadSectorTilt() {
+        const generation = exposureGeneration;
+        _sectorTiltFull = [];
+        _sectorHoldingContribs = {};
+        $("sector-tilt-chart")?.replaceChildren();
         showLoading("sector-tilt-loading", true);
         showEmpty("sector-tilt-empty", false);
         try {
             const res = await PortfolioWorkspace.response("/api/portfolio/sector-tilt");
             const data = await res.json();
-            if (!data.has_data) {
-                showEmpty("sector-tilt-empty", true);
-                const root = $("sector-tilt-chart");
-                if (root) root.innerHTML = "";
+            if (generation !== exposureGeneration) return;
+            if (!data.has_data || pricesIncomplete()) {
+                showAllocationUnavailable("sector-tilt-empty");
                 return;
             }
             _sectorTiltFull = data.sectors || [];
             _sectorHoldingContribs = data.holding_contributions || {};
             renderSectorTilt(_sectorTiltFull);
         } catch (err) {
+            if (generation !== exposureGeneration) return;
             console.warn("Sector tilt failed:", err);
             showEmpty("sector-tilt-empty", true);
             const root = $("sector-tilt-chart");
             if (root) root.innerHTML = "";
         } finally {
-            showLoading("sector-tilt-loading", false);
+            if (generation === exposureGeneration) showLoading("sector-tilt-loading", false);
         }
     }
 
@@ -2089,25 +2157,16 @@ const AnalyticsCharts = (() => {
         }).join("");
     }
 
-    async function loadConvictionGaps() {
-        showLoading("conviction-gap-loading", true);
-        showEmpty("conviction-gap-empty", false);
-        try {
-            const res = await PortfolioWorkspace.response("/api/portfolio/conviction-gaps");
-            const data = await res.json();
-            if (!data.has_data) {
-                showEmpty("conviction-gap-empty", true);
-                const list = $("conviction-gap-list");
-                if (list) list.innerHTML = "";
-                return;
-            }
-            renderConvictionGaps(data.gaps || [], data.summary || null);
-        } catch (err) {
-            console.warn("Conviction gaps failed:", err);
-            showEmpty("conviction-gap-empty", true);
-        } finally {
-            showLoading("conviction-gap-loading", false);
-        }
+    function clearConvictionGaps() {
+        $("conviction-gap-list")?.replaceChildren();
+        $("conviction-gap-summary")?.replaceChildren();
+        showEmpty("conviction-gap-summary", false);
+    }
+
+    function loadConvictionGaps() {
+        return loadWeightedChart("conviction-gap", clearConvictionGaps,
+            () => PortfolioWorkspace.json("/api/portfolio/conviction-gaps"),
+            data => renderConvictionGaps(data.gaps || [], data.summary || null));
     }
 
     const CS_BAND_META = {
@@ -2180,23 +2239,14 @@ const AnalyticsCharts = (() => {
             </div>`;
     }
 
-    async function loadConfidenceSpectrum() {
-        showLoading("confidence-spectrum-loading", true);
-        showEmpty("confidence-spectrum-empty", false);
-        try {
-            const res = await PortfolioWorkspace.response("/api/portfolio/confidence-spectrum");
-            const data = await res.json();
-            if (!data.has_data) {
-                showEmpty("confidence-spectrum-empty", true);
-                return;
-            }
-            renderConfidenceSpectrum(data.buckets || [], data.avg_confidence || 0, data.holdings || []);
-        } catch (err) {
-            console.warn("Confidence spectrum failed:", err);
-            showEmpty("confidence-spectrum-empty", true);
-        } finally {
-            showLoading("confidence-spectrum-loading", false);
-        }
+    function clearConfidenceSpectrum() {
+        $("confidence-spectrum-chart")?.replaceChildren();
+    }
+
+    function loadConfidenceSpectrum() {
+        return loadWeightedChart("confidence-spectrum", clearConfidenceSpectrum,
+            () => PortfolioWorkspace.json("/api/portfolio/confidence-spectrum"),
+            data => renderConfidenceSpectrum(data.buckets || [], data.avg_confidence || 0, data.holdings || []));
     }
 
     function renderMacroAlignmentLegend(points) {
@@ -2228,18 +2278,18 @@ const AnalyticsCharts = (() => {
         if (shell) shell.hidden = !visible;
     }
 
-    async function loadMacroAlignment() {
-        showLoading("macro-alignment-loading", true);
-        showEmpty("macro-alignment-empty", false);
-        try {
-            const res = await PortfolioWorkspace.response("/api/portfolio/macro-alignment");
-            const data = await res.json();
-            if (!data.has_data || !data.points?.length) {
-                showEmpty("macro-alignment-empty", true);
-                setMacroAlignmentChartVisible(false);
-                macroAlignmentChart?.destroy();
-                macroAlignmentChart = null;
-                renderMacroAlignmentLegend([]);
+    function clearMacroAlignment() {
+        setMacroAlignmentChartVisible(false);
+        macroAlignmentChart?.destroy();
+        macroAlignmentChart = null;
+        renderMacroAlignmentLegend([]);
+    }
+
+    function loadMacroAlignment() {
+        const read = () => PortfolioWorkspace.json("/api/portfolio/macro-alignment");
+        return loadWeightedChart("macro-alignment", clearMacroAlignment, read, data => {
+            if (!data.points?.length) {
+                showAllocationUnavailable("macro-alignment-empty");
                 return;
             }
             showEmpty("macro-alignment-empty", false);
@@ -2328,7 +2378,6 @@ const AnalyticsCharts = (() => {
                 },
             };
 
-            macroAlignmentChart?.destroy();
             macroAlignmentChart = new Chart(ctx, {
                 type: "scatter",
                 plugins: [quadrantPlugin],
@@ -2416,28 +2465,25 @@ const AnalyticsCharts = (() => {
                     },
                 },
             });
-        } catch (err) {
-            console.warn("Macro alignment failed:", err);
-            showEmpty("macro-alignment-empty", true);
-            setMacroAlignmentChartVisible(false);
-            renderMacroAlignmentLegend([]);
-        } finally {
-            showLoading("macro-alignment-loading", false);
-        }
+        });
     }
 
     async function loadSectorTreemap() {
+        const generation = exposureGeneration;
+        treemapChart?.destroy();
+        treemapChart = null;
+        clearTreemapOverlay();
+        const canvas = $("sector-treemap-chart");
+        if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
         showLoading("treemap-loading", true);
         showEmpty("treemap-empty", false);
         try {
             const data = await fetchPortfolioExposure();
+            if (generation !== exposureGeneration) return;
             const sectors = (data.sector_exposure || []).filter(s => s.weight_pct > 0);
 
-            if (!sectors.length) {
-                showEmpty("treemap-empty", true);
-                treemapChart?.destroy();
-                treemapChart = null;
-                clearTreemapOverlay();
+            if (data.allocation_complete === false || !sectors.length) {
+                showAllocationUnavailable("treemap-empty", data.allocation_complete === false);
                 return;
             }
 
@@ -2456,7 +2502,6 @@ const AnalyticsCharts = (() => {
                 value: s.weight_pct,
             }));
 
-            treemapChart?.destroy();
             treemapChart = new Chart(ctx, {
                 type: "treemap",
                 data: {
@@ -2501,10 +2546,11 @@ const AnalyticsCharts = (() => {
             treemapChart.$sectors = sectors;
             renderTreemapLabelOverlay(treemapChart);
         } catch (err) {
+            if (generation !== exposureGeneration) return;
             console.warn("Treemap failed:", err);
             showEmpty("treemap-empty", true);
         } finally {
-            showLoading("treemap-loading", false);
+            if (generation === exposureGeneration) showLoading("treemap-loading", false);
         }
     }
 
@@ -2540,22 +2586,26 @@ const AnalyticsCharts = (() => {
     }
 
     async function loadGeoExposure() {
+        const generation = exposureGeneration;
+        $("geo-exposure-list")?.replaceChildren();
         showLoading("geo-loading", true);
         showEmpty("geo-empty", false);
         try {
             const data = await fetchPortfolioExposure();
+            if (generation !== exposureGeneration) return;
             const countries = (data.country_exposure || []).slice(0, 12);
 
-            if (!countries.length) {
-                showEmpty("geo-empty", true);
+            if (data.allocation_complete === false || !countries.length) {
+                showAllocationUnavailable("geo-empty", data.allocation_complete === false);
                 return;
             }
             drawGeoList(countries);
         } catch (err) {
+            if (generation !== exposureGeneration) return;
             console.warn("Geo exposure failed:", err);
             showEmpty("geo-empty", true);
         } finally {
-            showLoading("geo-loading", false);
+            if (generation === exposureGeneration) showLoading("geo-loading", false);
         }
     }
 
@@ -2646,24 +2696,14 @@ const AnalyticsCharts = (() => {
         }).join("");
     }
 
-    async function loadContributionChart() {
-        showLoading("contribution-loading", true);
-        showEmpty("contribution-empty", false);
-        try {
-            const res = await PortfolioWorkspace.response(`/api/portfolio/contribution?period=${contributionPeriod}`);
-            const data = await res.json();
+    function clearContribution() {
+        $("contribution-chart")?.replaceChildren();
+    }
 
-            if (!data.has_data) {
-                showEmpty("contribution-empty", true);
-                return;
-            }
-            renderContributionChart(data);
-        } catch (err) {
-            console.warn("Contribution chart failed:", err);
-            showEmpty("contribution-empty", true);
-        } finally {
-            showLoading("contribution-loading", false);
-        }
+    function loadContributionChart() {
+        return loadWeightedChart("contribution", clearContribution,
+            () => PortfolioWorkspace.json(`/api/portfolio/contribution?period=${contributionPeriod}`),
+            renderContributionChart);
     }
 
     function renderContributionChart(data) {
@@ -2786,7 +2826,7 @@ const AnalyticsCharts = (() => {
         const tickers = Object.keys(signals).filter(t => !watchlistTickers.has(t));
 
         if (!tickers.length) {
-            showEmpty("signal-board-empty", true);
+            showAllocationUnavailable("signal-board-empty", false);
             grid.innerHTML = "";
             return;
         }
@@ -2819,6 +2859,12 @@ const AnalyticsCharts = (() => {
 
         const signals = data?.signals || {};
         const health = data?.portfolio_health || {};
+        if (pricesIncomplete() || data?.portfolio_exposure?.allocation_complete === false
+            || health.concentration_band === "unavailable") {
+            root.hidden = true;
+            showAllocationUnavailable("portfolio-outlook-empty", true);
+            return;
+        }
         const buckets = { add: 0, hold: 0, trim: 0, unknown: 0 };
         let confWeighted = 0;
         let weightTotal = 0;
@@ -2840,11 +2886,12 @@ const AnalyticsCharts = (() => {
 
         if (weightTotal <= 0) {
             root.hidden = true;
-            showEmpty("portfolio-outlook-empty", true);
+            showAllocationUnavailable("portfolio-outlook-empty");
             return;
         }
 
         root.hidden = false;
+        root.style.display = "";
         showEmpty("portfolio-outlook-empty", false);
 
         const segments = [
@@ -2871,7 +2918,7 @@ const AnalyticsCharts = (() => {
         const avgConf = Math.round(confWeighted / weightTotal);
         const dominant = (health.dominant_action || "hold").toUpperCase();
         const dominantColor = actionColor(health.dominant_action || "hold");
-        const conc = concentrationPlain(health.concentration_band || "medium");
+        const conc = concentrationPlain(health.concentration_band || "Unavailable");
 
         stats.innerHTML = html`
             <div class="verdict-mix-stat verdict-mix-stat--accent" style="--vm-accent:${dominantColor}">
@@ -3004,25 +3051,28 @@ const AnalyticsCharts = (() => {
     function renderMarketsContext(data) {
         const summary = $("markets-portfolio-summary");
         const markets = data?.markets || [];
+        const available = data?.has_data === true && !pricesIncomplete();
 
         if (summary) {
-            if (data?.summary) {
-                summary.textContent = data.summary;
-                summary.hidden = false;
-            } else {
-                summary.hidden = true;
-            }
+            summary.textContent = available ? data.summary || "" : "";
+            summary.hidden = !summary.textContent;
         }
 
         refreshMarketsTape(markets);
-        renderMarketsPortfolioGrid(markets);
+        renderMarketsPortfolioGrid(available ? markets : []);
     }
 
     async function refreshMarketsFromApi() {
+        const generation = exposureGeneration;
+        $("markets-portfolio-summary")?.setAttribute("hidden", "");
+        $("markets-portfolio-grid")?.replaceChildren();
         try {
-            renderMarketsContext(await PortfolioWorkspace.json("/api/portfolio/market-context"));
+            const data = await PortfolioWorkspace.json("/api/portfolio/market-context");
+            if (generation === exposureGeneration) renderMarketsContext(data);
         } catch (err) {
+            if (generation !== exposureGeneration) return;
             console.warn("Markets context failed:", err);
+            renderMarketsPortfolioGrid([]);
         }
     }
 
@@ -3109,13 +3159,31 @@ const AnalyticsCharts = (() => {
     }
 
     function onRefresh() {
-        // Dropping the local copy is not enough now that the payload is shared —
-        // without this the next read would be served the old one from the
-        // endpoint cache and "refresh" would quietly stop refetching.
-        _portfolioExposureCache = null;
-        PortfolioWorkspace.invalidate(exposureUrl());
-        // Same reason as the exposure line above: these are shared entries now,
-        // so a refresh has to drop them or the panes redraw yesterday's payload.
+        // Dashboard invalidates the shared exposure URL before reloading prices.
+        // Retire older requests and redraw inactive panes on their next visit.
+        exposureGeneration++;
+        if (activePane !== "risk" && rendered.has("risk")) {
+            clearBetaGauge();
+            clearRollingVol();
+            clearRiskReward();
+        }
+        if (activePane !== "signals" && rendered.has("signals")) {
+            clearPortfolioOutlook();
+            clearContribution();
+            clearConvictionGaps();
+            clearConfidenceSpectrum();
+        }
+        if (typeof portfolioCoverageComplete === "function" && !portfolioCoverageComplete()) {
+            _moduleInsightsCache.ai = null;
+            _moduleInsightsCache.local = null;
+            document.querySelectorAll("[data-widget-insight]").forEach(el => {
+                el.textContent = "";
+                el.hidden = true;
+            });
+        }
+        for (const pane of ["risk", "exposure", "signals"]) {
+            if (activePane !== pane) rendered.delete(pane);
+        }
         PortfolioWorkspace.invalidate(BENCHMARK_COMPARISON_URL);
         loadWidgetInsights(true);
         if (activePane === "performance" && rendered.has("performance")) loadPerformancePane();

@@ -111,6 +111,7 @@ def build_snapshot(
         total_value = valuation.total_value
         valuation_quality = {
             "data_quality": valuation.data_quality,
+            **getattr(valuation, "cost_coverage", {}),
             "missing_tickers": list(valuation.missing_tickers),
             "foreign_currency_tickers": list(valuation.foreign_currency_tickers),
             "priced_position_count": valuation.priced_position_count,
@@ -144,10 +145,7 @@ def build_snapshot(
     if not exposure_current:
         portfolio_exposure = {}
 
-    return_map = {
-        h["ticker"]: float(h.get("total_return_pct") or 0)
-        for h in holdings_rows
-    }
+    return_map = {h["ticker"]: h.get("total_return_pct") for h in holdings_rows}
 
     # Per-holding compact entries
     holdings_data = []
@@ -159,7 +157,7 @@ def build_snapshot(
             "action": sig.get("action", "needs-data"),
             "conf": sig.get("confidence", 0),
             "alloc_pct": alloc_map.get(ticker) if allocation_complete else None,
-            "ret_pct": return_map.get(ticker, 0),
+            "ret_pct": return_map.get(ticker),
             "reason": (sig.get("reasons") or [""])[0][:80],
             "risk": (sig.get("risks") or [""])[0][:60],
             "flip": sig.get("flip_triggers"),
@@ -178,7 +176,7 @@ def build_snapshot(
     sector_tilt_data: dict = {}
     conviction_data: dict = {}
     try:
-        if holdings_rows:
+        if holdings_rows and allocation_complete:
             beta_data = compute_portfolio_beta(holdings_rows) or {}
             vol_data = compute_rolling_volatility(holdings_rows) or {}
             sector_tilt_data = compute_sector_tilt(holdings_rows) or {}
@@ -194,7 +192,7 @@ def build_snapshot(
     # "sectors"/"countries" here silently shipped Claude an empty exposure block.
     sectors = (portfolio_exposure.get("sector_exposure") or [])[:4]
     countries = (portfolio_exposure.get("country_exposure") or [])[:3]
-    hhi = float(portfolio_exposure.get("concentration_hhi") or 0) if exposure_current else None
+    hhi = portfolio_exposure.get("concentration_hhi") if exposure_current else None
 
     # Conviction gaps summary
     gap_items = (conviction_data.get("gaps") or [])[:3]
@@ -412,4 +410,12 @@ def build_fallback(scan: ScanResult, snapshot: dict | None = None) -> dict:
             ),
         }
     )
+    missing_costs = valuation.get("missing_cost_tickers") or []
+    if missing_costs or valuation.get("unknown_cost_trade_count"):
+        plan["thesis"] = (
+            "Profit is unknown. Save a positive average cost in Manage for "
+            + ", ".join(missing_costs) + "."
+            if missing_costs else "Realized profit is unknown because past sales lack cost records."
+        )
+        plan["best_return_note"] = "Portfolio returns need complete USD prices and recorded costs."
     return plan

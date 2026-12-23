@@ -216,6 +216,9 @@ def test_install_creates_verified_backup_and_rollback_point(tmp_path, monkeypatc
     assert Path(rollback_point["db_backup"]).exists()
     assert backup_service.verify_backup(Path(rollback_point["db_backup"]), expected_min_holdings=1)
     assert rollback_point["env_backup"] and Path(rollback_point["env_backup"]).exists()
+    for name in ("db", "env"):
+        snapshot = Path(rollback_point[f"{name}_backup"])
+        assert rollback_point[f"{name}_sha256"] == update_downloader.compute_sha256(snapshot)
     assert rollback_point["version"]
     # pylint: enable=unsubscriptable-object
 

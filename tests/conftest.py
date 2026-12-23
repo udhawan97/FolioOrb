@@ -24,7 +24,7 @@ from __future__ import annotations
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -144,3 +144,31 @@ def _api_client(db):  # pylint: disable=redefined-outer-name
         return TestClient(app)
 
     return mount
+
+
+@pytest.fixture(name="session_factory")
+def _session_factory(tmp_path):
+    """Return independent production-shaped sessions over one WAL database."""
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'financial-race.db'}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
+
+    Base.metadata.create_all(bind=engine)
+    factory = sessionmaker(bind=engine, autoflush=False)
+    seed = factory()
+    seed.add(Portfolio(id=1, name="Concurrent Test"))
+    seed.commit()
+    seed.close()
+    yield factory
+    engine.dispose()

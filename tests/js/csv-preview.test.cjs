@@ -306,7 +306,8 @@ test("lost response before or after commit stays blocked through reload until ex
         await first.controller.start(file()); await first.controller.confirm();
         assert.match(first.get("status").textContent, /Outcome needs reconciliation/);
         assert.ok(memory.getItem(MARKER));
-        const ui = setup(fetch, { storage: memory });
+        const refreshed = [];
+        const ui = setup(fetch, { storage: memory, refresh: async id => refreshed.push(id) });
         assert.match(ui.get("status").textContent, /reconciliation/i);
         assert.equal(calls.length, 2, "reload sends no retry or read automatically");
         await ui.controller.start(file());
@@ -318,10 +319,38 @@ test("lost response before or after commit stays blocked through reload until ex
         await ui.controller.startFresh(); assert.ok(memory.getItem(MARKER));
         ui.get("acknowledge").checked = true; ui.get("acknowledge").handlers.change();
         await ui.get("fresh").click();
+        assert.deepEqual(refreshed, [1]);
         assert.equal(memory.getItem(MARKER), null);
         assert.equal(calls.length, 3, "starting fresh does not implicitly preview or import");
         assert.equal(ui.get("choose").textContent, "Preview CSV…");
     }
+});
+
+test("a failed or canceled acknowledgement keeps the recovery marker and never replays the write", async () => {
+    const report = confirmable(), memory = storage(), calls = [];
+    memory.setItem(MARKER, JSON.stringify(marker(report)));
+    let release, attempts = 0;
+    const ui = setup(async url => { calls.push(url); return ok(comparison(report)); }, {
+        storage: memory,
+        refresh: async () => {
+            if (++attempts === 1) throw new Error("offline");
+            await new Promise(resolve => { release = resolve; });
+        },
+    });
+    await ui.controller.start(file());
+    ui.get("acknowledge").checked = true;
+    await ui.controller.startFresh();
+    assert.match(ui.get("status").textContent, /Could not refresh holdings/);
+    assert.ok(memory.getItem(MARKER));
+    const pending = ui.controller.startFresh();
+    await ui.controller.startFresh();
+    assert.equal(attempts, 2);
+    ui.controller.cancel();
+    release();
+    await pending;
+    assert.ok(memory.getItem(MARKER));
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /reconcile/);
 });
 
 test("unknown or malformed comparison never unlocks a new preview", async () => {

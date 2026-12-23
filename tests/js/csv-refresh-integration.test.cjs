@@ -24,19 +24,21 @@ function harness() {
         PortfolioWorkspace: { id: 1, json: () => read },
         createCsvPreview: options => { config = options; },
         renderManageHoldingsData: rows => painted.push(rows),
-        refreshPortfolioMutationInBackground: () => background.push(true),
+        refreshPortfolioMutationInBackground: options => background.push(options),
     };
     vm.createContext(context);
     vm.runInContext(['initCsvImport', 'invalidateManageHoldingsLoad'].map(extract).join('\n'), context);
     context.initCsvImport();
-    return { context, painted, background, resolve, reject, refresh: () => config.refresh(1) };
+    return { context, painted, background, resolve, reject, refresh: signal => config.refresh(1, signal) };
 }
-for (const scenario of ['success', 'failed', 'scope-changed', 'superseded']) {
+for (const scenario of ['success', 'failed', 'scope-changed', 'superseded', 'cancelled']) {
     test(`CSV refresh ${scenario} fences stale manager paints`, async () => {
         const h = harness();
-        const refreshing = h.refresh();
+        const controller = new AbortController();
+        const refreshing = h.refresh(controller.signal);
         if (scenario === 'failed') h.reject(new Error('offline'));
         else {
+            if (scenario === 'cancelled') controller.abort();
             if (scenario === 'scope-changed') h.context.PortfolioWorkspace.id = 2;
             if (scenario === 'superseded') h.context.invalidateManageHoldingsLoad();
             h.resolve({ portfolio_id: 1, holdings: [{ id: 7 }] });
@@ -45,6 +47,7 @@ for (const scenario of ['success', 'failed', 'scope-changed', 'superseded']) {
             await refreshing;
             assert.equal(h.painted.length, 1);
             assert.equal(h.background.length, 1);
+            assert.equal(h.background[0].includeManageHoldings, false);
         } else {
             await assert.rejects(refreshing);
             assert.equal(h.painted.length, 0);

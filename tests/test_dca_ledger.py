@@ -542,3 +542,40 @@ def test_catchup_still_fetches_for_daily_plans():
 
     ledger.run_catchup(1)
     assert calls, "daily plans need the calendar to know what is due"
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize(
+    "watchlist,shares,cost,reason",
+    [(True, 0, 0, "research"), (True, 10, 200, "research"), (False, 10, 0, "average cost")],
+)
+def test_apply_preserves_research_or_unknown_basis(bulk, watchlist, shares, cost, reason):
+    db = make_db()
+    row = db.query(Holding).one()
+    row.is_watchlist, row.shares, row.avg_cost = watchlist, shares, cost
+    row.notes = "Keep for review"
+    db.commit()
+    ledger = DcaLedger(
+        db, ticker_validator=usd_validation, price_history_loader=closes, today=lambda: TODAY
+    )
+    ledger.create_plan(
+        portfolio_id=1, ticker="VOO", amount=50, frequency="weekly", start_date="2026-06-05"
+    )
+    ids = [item["id"] for item in ledger.list_contributions(1)]
+    assert len(ids) == 2
+    with pytest.raises(DcaConflictError, match=reason):
+        if bulk:
+            ledger.apply_all_pending(1, portfolio_id=1, contribution_ids=ids)
+        else:
+            ledger.apply_contribution(ids[0], portfolio_id=1)
+    db.expire_all()
+    assert db.query(Holding).one() is row
+    assert (row.is_watchlist, row.shares, row.avg_cost) == (watchlist, shares, cost)
+    assert row.is_active and row.notes == "Keep for review"
+    for item in db.query(DcaContribution):
+        assert item.status == "pending" and item.applied_holding_id is None
+    if not watchlist:
+        row.avg_cost = 200
+        db.commit()
+        ledger.apply_all_pending(1, portfolio_id=1, contribution_ids=ids)
+        assert row.shares == 11 and row.avg_cost == pytest.approx(2100 / 11)

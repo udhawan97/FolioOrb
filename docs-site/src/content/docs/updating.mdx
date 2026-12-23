@@ -44,18 +44,34 @@ app to exit and before mounting. Missing or changed bytes stop installation.
 ### If an update misbehaves
 
 Open **Settings → Software Update → Restore previous version…** to roll back to the version you
-were on before. FolioOrb requires a verified snapshot of your current data before handoff; that snapshot
-remains available for recovery. You choose whether to also restore your pre-update data. If the app fails to start
-after an update, it offers the rollback for you automatically.
+were on before. FolioOrb saves a verified snapshot of your current data first.
+Leave both boxes unchecked to keep your current data and settings.
 
-Keeping current data remains the default. If you also choose the earlier data,
+**Restore my data** selects the earlier database. **Restore my saved settings**
+is a separate choice available with an earlier database and a saved settings file.
+It replaces the local `.env` file and could reactivate an old Anthropic API key
+on a later launch. Leave it unchecked to keep your current settings, including
+a changed or removed key. Process environment overrides still take precedence.
+
+If you choose the earlier data,
 FolioOrb verifies the previous installer and queues the restore. **Quit and reopen
 FolioOrb** to continue. The current version takes another safety snapshot after
 your last writes, restores the earlier data before opening the database, and
 hands off to the installer. If the installer is missing or has changed before
 restart, current data is retained. If its launch fails after restoration, the
-restore receipt records that the earlier data was restored and installation failed;
-the safety snapshot remains in the Backup Vault.
+Backup Vault receipt records the database and installer outcomes separately.
+The safety snapshot remains in the vault.
+
+If the requested settings are missing, unreadable, changed, or would switch the
+selected database, FolioOrb keeps your active settings. After a database restore
+it pauses the installer so you can review the receipt in **Backup Vault**.
+To proceed with the restored database and current settings, choose **Restore
+Previous Version** again with both boxes unchecked.
+
+Only one restore can be queued. Reopen the same version and profile to finish
+it. A changed database destination, changed backup, or unrecognized older request
+requires fresh confirmation. If a restore was interrupted, check the current
+database and settings first. FolioOrb does not replay the request.
 
 Archived installers must also match their release checksums. Verification may
 require an internet connection. When release signing is configured, the existing

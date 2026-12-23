@@ -14,6 +14,8 @@ from calendar import monthrange
 from datetime import date, timedelta
 import math
 
+from app.services.cost_basis import has_average_cost
+
 # Supported cadences. "daily" books one buy per *trading* day; "weekly" and
 # "monthly" step from the start date and execute on the first trading day on or
 # after each step (mirroring how a broker fills on the next market open).
@@ -159,6 +161,10 @@ def apply_to_holding(
     """
     new_shares = old_shares + buy_shares
     _require_finite(old_shares, old_avg, buy_shares, buy_amount, new_shares)
+    if old_shares > 0 and not has_average_cost(old_avg):
+        raise DcaArithmeticError(
+            "Save a positive average cost before adding a buy to this position."
+        )
     if new_shares <= 0:
         return 0.0, 0.0
     old_basis = old_shares * (old_avg or 0.0)
