@@ -159,6 +159,40 @@ def test_csv_uses_recorded_gain_for_subcent_sale_and_correction(
     check_recap(corrected_price, corrected_gain)
 
 
+@pytest.mark.parametrize("cost,price", [(0.00001, 0.00006), (0.00006, 0.00001)])
+def test_csv_preserves_exact_units_on_large_sale_and_correction(db, client, cost, price):
+    quantity = 100_000
+    db.add(Holding(id=1, portfolio_id=1, ticker="TINY", shares=quantity + 1, avg_cost=cost))
+    db.commit()
+    result = client.put(API + "/holdings/1", json={"shares": 1, "sale_price": price})
+    assert result.status_code == 200
+    sale = db.query(RealizedTrade).one()
+
+    def check_recap(expected_cost, expected_price):
+        detail, total = _csv_rows(portfolio_records.build_realized_recap_csv(
+            db, 1, sale.created_at.year
+        ))
+        unit_price = Decimal(str(expected_price))
+        unit_cost = Decimal(str(expected_cost))
+        assert Decimal(detail["sale_price_usd"]) == Decimal(str(sale.sale_price)) == unit_price
+        assert Decimal(detail["average_cost_usd"]) == Decimal(str(sale.avg_cost)) == unit_cost
+        assert Decimal(detail["shares_sold"]) == quantity
+        proceeds = quantity * unit_price
+        basis = quantity * unit_cost
+        assert Decimal(str(sale.realized_gain)) == proceeds - basis
+        for row in (detail, total):
+            assert Decimal(row["proceeds_usd"]) == proceeds
+            assert Decimal(row["average_cost_basis_usd"]) == basis
+            assert Decimal(row["realized_gain_usd"]) == proceeds - basis
+
+    check_recap(cost, price)
+    result = client.patch(
+        f"{API}/trades/{sale.id}", json={"avg_cost": price, "sale_price": cost}
+    )
+    assert result.status_code == 200
+    check_recap(price, cost)
+
+
 def test_legacy_sale_suppresses_only_affected_results_until_corrected(db, client):
     unknown = _sale("LOSS", 0)
     db.add_all([
@@ -204,6 +238,7 @@ def test_records_keep_known_proceeds_without_inventing_profit(db):
         assert row["average_cost_basis_usd"] == row["realized_gain_usd"] == ""
         assert row["basis_method"] == "unknown" and "unknown" in row["limitations"]
     assert rows[1]["realized_gain_usd"] == "5.00" and rows[-1]["proceeds_usd"] == "30.00"
+    assert rows[1]["sale_price_usd"] == "15.0000" and rows[1]["average_cost_usd"] == "10.0000"
     db.rollback()
     with ZipFile(io.BytesIO(portfolio_records.build_portable_archive(db))) as archive:
         records = _csv_rows(archive.read("realized_trades.csv"))

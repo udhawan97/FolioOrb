@@ -925,6 +925,28 @@ test("missing open or historical costs keep known prices visible while withholdi
     assert.match(describePortfolioSyncQuality(legacy).text, /1 past sale without/);
 });
 
+test("realized sale prices and average costs retain tiny unit prices in both columns", () => {
+    const rows = [];
+    const table = { insertRow: () => { const row = {}; rows.push(row); return row; } };
+    const { renderRealizedTable } = valuationHarness(["renderRealizedTable"], {
+        document: { getElementById: () => table },
+        valueClass: () => "neutral", inlineJsString: JSON.stringify, escapeHtml: String,
+    });
+    const trade = { ticker: "TINY", shares_sold: 1 };
+    renderRealizedTable([
+        { ...trade, id: 1, sale_price: 0.00001, avg_cost: 0.00006 },
+        { ...trade, id: 2, sale_price: 0.00006, avg_cost: 0.00001 },
+        { ...trade, id: 3, sale_price: 0.004, avg_cost: 32 },
+        { ...trade, id: 4, sale_price: null, avg_cost: null },
+    ], { isPartial: false });
+    const prices = rows.map(row => Array.from(row.innerHTML.matchAll(/<td class="text-end">([^<]*)<\/td>/g),
+        match => match[1]).slice(1, 3));
+    assert.deepEqual(prices, [
+        ["$0.00001", "$0.00006"], ["$0.00006", "$0.00001"],
+        ["$0.0040", "$32.00"], ["Unknown", "Unknown"],
+    ]);
+});
+
 test("legacy unknown-cost sales never render as zero-cost wins or zero profit", () => {
     const rows = [];
     const table = { insertRow: () => { const row = {}; rows.push(row); return row; } };

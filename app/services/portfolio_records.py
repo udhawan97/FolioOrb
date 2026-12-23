@@ -91,7 +91,7 @@ def _decimal_value(value, places: int) -> Decimal:
 
 def _unit_price(value: Decimal) -> Decimal:
     rounded = _decimal_value(value, 4)
-    return value if value > 0 and not rounded else rounded
+    return rounded if rounded == value else value
 
 
 def build_realized_recap_csv(

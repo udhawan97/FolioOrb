@@ -32,6 +32,13 @@ const formatUsdTiny = (n) => {
     if (value > 0 && value < 0.01) return `$${value.toFixed(4)}`;
     return `$${value.toFixed(2)}`;
 };
+const formatTradeUnitPrice = (n) => {
+    const value = toNumber(n);
+    if (value <= 0) return "Unknown";
+    // Keep the recorded sub-cent price when four decimals would change it.
+    if (value < 0.01 && Number(value.toFixed(4)) !== value) return `$${value}`;
+    return formatUsdTiny(value);
+};
 const formatCompactNumber = (n) => {
     const value = toNumber(n);
     const abs = Math.abs(value);
@@ -3664,8 +3671,8 @@ function renderRealizedTable(trades, disclosure = describeRealizedQuality()) {
             <td class="text-secondary small">${day}</td>
             <td class="fw-bold">${escapeHtml(t.ticker)}</td>
             <td class="text-end">${toNumber(t.shares_sold).toFixed(3)}</td>
-            <td class="text-end">${formatUsdTiny(t.sale_price)}</td>
-            <td class="text-end">${t.avg_cost > 0 ? formatUsdTiny(t.avg_cost) : "Unknown"}</td>
+            <td class="text-end">${formatTradeUnitPrice(t.sale_price)}</td>
+            <td class="text-end">${formatTradeUnitPrice(t.avg_cost)}</td>
             <td class="text-end ${valueClass(t.realized_gain)}">${isFiniteNumber(t.realized_gain) ? formatSignedCurrency(t.realized_gain) : "Unknown"}</td>
             <td class="text-end ${valueClass(t.total_return_pct)}">${formatOptionalPct(t.total_return_pct)}</td>
             <td class="text-end">
