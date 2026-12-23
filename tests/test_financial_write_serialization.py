@@ -7,16 +7,13 @@ import threading
 
 from fastapi import HTTPException
 import pytest
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import sessionmaker
 
 from app.models import (
-    Base,
     DcaContribution,
     DcaPlan,
     Holding,
-    Portfolio,
     PortfolioSnapshot,
     RealizedTrade,
 )
@@ -25,34 +22,6 @@ from app.schemas import HoldingRemoval, HoldingUpdate
 from app.services import realized_sales
 from app.services.dca_ledger import DcaConflictError, DcaLedger
 from app.services.realized_sales import SaleCorrection
-
-
-@pytest.fixture(name="session_factory")
-def _session_factory(tmp_path):
-    """Return independent production-shaped sessions over one WAL database."""
-    engine = create_engine(
-        f"sqlite:///{tmp_path / 'financial-race.db'}",
-        connect_args={"check_same_thread": False},
-    )
-
-    @event.listens_for(engine, "connect")
-    def _configure_sqlite(dbapi_connection, _connection_record):
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA busy_timeout=5000")
-            cursor.execute("PRAGMA foreign_keys=ON")
-        finally:
-            cursor.close()
-
-    Base.metadata.create_all(bind=engine)
-    factory = sessionmaker(bind=engine, autoflush=False)
-    seed = factory()
-    seed.add(Portfolio(id=1, name="Concurrent Test"))
-    seed.commit()
-    seed.close()
-    yield factory
-    engine.dispose()
 
 
 def _seed_contribution(session_factory, *, status: str):
@@ -304,7 +273,7 @@ def test_update_resuming_after_removal_cannot_sell_archived_shares_again(
             "source_currency": "USD",
         }
 
-    monkeypatch.setattr(portfolio_router, "get_stock_data", paused_quote)
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", paused_quote)
     update_session = session_factory()
     remove_session = session_factory()
 
@@ -893,7 +862,7 @@ def test_state_change_after_quote_discovery_never_loads_provider_under_writer(
         "begin_financial_write",
         pause_reduction_writer,
     )
-    monkeypatch.setattr(portfolio_router, "get_stock_data", provider_must_not_run)
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", provider_must_not_run)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(

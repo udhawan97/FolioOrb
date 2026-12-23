@@ -22,7 +22,9 @@ kept and the user is pointed at the releases page.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
+from app import app_settings
 from app.services import (
     backup_service,
     update_downloader,
@@ -35,23 +37,24 @@ from app.services.update_service import UpdateStatus
 logger = logging.getLogger(__name__)
 
 def _rollback_point() -> dict | None:
-    from app import app_settings
-
     return app_settings.load_settings().get("rollback_point")
 
 
 def can_rollback() -> bool:
     """True when a rollback point with an existing, verified DB backup is present."""
-    from pathlib import Path
-
     point = _rollback_point()
     if not point or not point.get("db_backup"):
         return False
     return Path(point["db_backup"]).exists()
 
 
-def rollback(restore_data: bool = False) -> dict:  # pylint: disable=too-many-return-statements
+def rollback(  # pylint: disable=too-many-return-statements
+    restore_data: bool = False, restore_settings: bool = False,
+) -> dict:
     """Roll back to the previous version. See module docstring for the contract."""
+    if (not isinstance(restore_data, bool) or not isinstance(restore_settings, bool)
+            or (restore_settings and not restore_data)):
+        raise ValueError("Restore settings only alongside an explicit data rollback")
     # An explicit rollback may replace a downloaded update; checks may not.
     claimed, state = update_service.claim(UpdateStatus.BACKING_UP, expected=UpdateStatus.READY)
     if not claimed:
@@ -60,6 +63,10 @@ def rollback(restore_data: bool = False) -> dict:  # pylint: disable=too-many-re
         return state
 
     rollback_point = _rollback_point()
+    if app_settings.load_settings().get("pending_db_restore") is not None:
+        return update_service.mark(
+            UpdateStatus.ERROR, error="A restore is already queued. Review Backup Vault."
+        )
     if not rollback_point or not rollback_point.get("db_backup"):
         return update_service.mark(
             UpdateStatus.ERROR, error="There's no previous version to restore."
@@ -89,7 +96,9 @@ def rollback(restore_data: bool = False) -> dict:  # pylint: disable=too-many-re
     installer, installer_digest = verified_installer
 
     if restore_data:
-        return _queue_data_rollback(rollback_point, installer, installer_digest)
+        return _queue_data_rollback(
+            rollback_point, installer, installer_digest, restore_settings=restore_settings
+        )
 
     try:
         if update_downloader.compute_sha256(installer) != installer_digest:
@@ -108,35 +117,29 @@ def rollback(restore_data: bool = False) -> dict:  # pylint: disable=too-many-re
 
 
 
-def _queue_data_rollback(rollback_point: dict, installer, installer_digest: str) -> dict:
+def _queue_data_rollback(
+    rollback_point: dict, installer, installer_digest: str, *, restore_settings: bool = False,
+) -> dict:
     """Persist explicit consent for the current binary's next clean startup."""
-    from app import app_settings
-    from pathlib import Path
-
     try:
-        if app_settings.load_settings().get("pending_db_restore"):
-            raise ValueError("A database restore is already queued")
-        snapshot = backup_service.resolve_backup_name(Path(rollback_point["db_backup"]).name)
-        if snapshot.resolve() != Path(rollback_point["db_backup"]).resolve():
-            raise ValueError("Rollback snapshot is outside the backup vault")
-        if not backup_service.verify_backup(snapshot):
-            raise ValueError("Rollback snapshot failed verification")
-        pending = {
-            "name": snapshot.name,
-            "kind": "rollback",
-            "installer": str(installer),
-            "installer_sha256": installer_digest,
-        }
-        if rollback_point.get("env_backup"):
-            environment = Path(rollback_point["env_backup"])
-            if environment.resolve().parent != backup_service.backups_dir().resolve():
-                raise ValueError("Rollback environment is outside the backup vault")
-            pending["environment"] = environment.name
-        app_settings.save_settings({"pending_db_restore": pending})
-    except Exception:
-        logger.exception("Could not queue rollback for a clean restart")
+        backup_service.queue_restore(
+            Path(rollback_point["db_backup"]).name,
+            rollback=rollback_point,
+            installer=installer,
+            installer_sha256=installer_digest,
+            restore_settings=restore_settings,
+        )
+    except app_settings.RestoreConflictError:
         return update_service.mark(
-            UpdateStatus.ERROR, error="Couldn't queue the rollback. Your data is unchanged."
+            UpdateStatus.ERROR, error="A restore is already queued. Review Backup Vault."
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.error("Could not queue rollback: %s", type(exc).__name__)
+        return update_service.mark(
+            UpdateStatus.ERROR,
+            error=("Couldn't queue the requested data and settings. Check the backups "
+                   "or try again with settings unchecked." if restore_settings else
+                   "Couldn't queue the rollback. Your data is unchanged."),
         )
     # Only the current binary can guarantee the new startup safety boundary.
     return update_service.mark(UpdateStatus.ROLLBACK_PENDING)
@@ -144,8 +147,6 @@ def _queue_data_rollback(rollback_point: dict, installer, installer_digest: str)
 
 def _resolve_previous_installer(rollback_point: dict):
     """Return the installer path and its trusted release digest, or refuse."""
-    from pathlib import Path
-
     version = rollback_point.get("version")
     if not version:
         return None

@@ -78,7 +78,7 @@
         if (recoveryBox) recoveryBox.hidden = !recovery && !invalidMarker;
         if (reconcileButton) reconcileButton.disabled = working || confirming || !file
             || recovery?.portfolio_id !== workspace.id || invalidMarker;
-        if (acknowledge) acknowledge.disabled = !comparisonIsKnown() || confirming;
+        if (acknowledge) acknowledge.disabled = !comparisonIsKnown() || working || confirming;
         if (fresh) fresh.disabled = working || confirming || !comparisonIsKnown()
             || !acknowledge?.checked;
     }
@@ -350,8 +350,29 @@
             }
         }
     }
-    function startFresh() {
-        if (!comparisonIsKnown() || !acknowledge?.checked || working || confirming) return;
+    async function startFresh() {
+        if (!comparisonIsKnown() || !acknowledge?.checked || working || confirming
+            || recovery?.portfolio_id !== workspace.id) return;
+        const request = generation, portfolioId = workspace.id;
+        working = true; controller = new AbortController(); syncControls();
+        result.setAttribute("aria-busy", "true");
+        try {
+            // A lost response may have followed a commit. Update the saved
+            // holdings before clearing the marker, without repeating confirm.
+            await refresh(portfolioId, controller.signal);
+            if (request !== generation || workspace.id !== portfolioId) return;
+        } catch (_) {
+            if (request === generation && workspace.id === portfolioId) {
+                announce("Could not refresh holdings. Review the comparison and try again. No import was sent.",
+                    "CSV confirmation — refresh required");
+            }
+            return;
+        } finally {
+            if (request === generation) {
+                working = false; controller = null; result.setAttribute("aria-busy", "false");
+                if (workspace.id !== portfolioId) cancel(false); else syncControls();
+            }
+        }
         try { forget(); } catch (_) { recoveryMessage("Recovery metadata could not be cleared."); return; }
         file = null; cancel();
     }

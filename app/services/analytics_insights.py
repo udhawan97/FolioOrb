@@ -85,12 +85,22 @@ def _concentration_word(hhi: float) -> str:
 
 def _performance_insight(perf: dict, valuation: dict) -> str:
     """Describe returns without presenting an incomplete valuation as whole."""
+    missing_costs = valuation.get("missing_cost_tickers") or []
+    if missing_costs:
+        return (
+            f"Profit is unknown for {', '.join(missing_costs)}. "
+            "Save a positive average cost in Manage."
+        )
+    if valuation.get("unknown_cost_trade_count"):
+        return "Realized profit is unknown because past sales lack cost records."
     if valuation.get("data_quality") not in (None, "complete"):
         missing = ", ".join(valuation.get("missing_tickers") or []) or "current positions"
         return (
             f"Live valuation is {valuation.get('data_quality')}; "
             f"return figures omit {missing}."
         )
+    if perf.get("has_holdings") and perf.get("total_return_pct") is None:
+        return "Total return is unavailable until prices and costs are complete."
     if perf.get("has_holdings"):
         hist_note = (
             f" with {perf.get('history_days', 0)} days of history tracked"
@@ -117,7 +127,9 @@ def build_local_analytics_insights(snapshot: dict[str, Any]) -> dict[str, Any]:
         "performance": _performance_insight(perf, valuation),
     }
 
-    if risk.get("has_data"):
+    if risk.get("has_data") and risk.get("concentration_hhi") is None:
+        insights["risk"] = _concentration_insight(None)
+    elif risk.get("has_data"):
         top = risk.get("top_sector")
         vol = risk.get("portfolio_vol_pct")
         vol_bit = f" ~{vol:.0f}% annual volatility." if vol else ""
@@ -195,7 +207,9 @@ def _beta_layman_short(beta: float) -> str:
 
 def _widget_perf_insights(perf: dict) -> dict[str, str]:
     out: dict[str, str] = {}
-    if perf.get("has_holdings"):
+    if perf.get("has_holdings") and perf.get("total_return_pct") is None:
+        out["total-return"] = "Total return is unavailable until prices and costs are complete."
+    elif perf.get("has_holdings"):
         out["total-return"] = (
             f"All-in return is {perf.get('total_return_pct', 0):+.1f}%"
             f" with {perf.get('today_pnl_pct', 0):+.1f}% today."
@@ -246,6 +260,16 @@ def _widget_benchmark_calendar_insights(widgets: dict) -> dict[str, str]:
     return out
 
 
+def _concentration_insight(hhi: float | None) -> str:
+    if hhi is None:
+        return "Concentration is unavailable until every owned position has a USD price."
+    spread_note = (
+        "spread your bets further to reduce single-name risk"
+        if hhi >= 0.5 else "diversification looks healthy"
+    )
+    return f"Your book reads {_concentration_word(hhi)} (HHI {(hhi * 100):.0f}) — {spread_note}."
+
+
 def _widget_risk_insights(risk: dict, widgets: dict) -> dict[str, str]:
     out: dict[str, str] = {}
     if not risk.get("has_data"):
@@ -284,7 +308,7 @@ def _widget_risk_insights(risk: dict, widgets: dict) -> dict[str, str]:
         f"Your portfolio sits at ~{port.get('annual_return_pct', 0):+.0f}% annual return"
         f" and ~{port.get('annual_vol_pct', 0):.0f}% volatility — "
         f"check where it lands vs peers."
-    )
+    ) if port else "Portfolio risk and return need complete position weights."
     out["risk-reward"] = _make_tip("risk-reward", rr_insight)
     out["correlation"] = _make_tip(
         "correlation",
@@ -292,17 +316,9 @@ def _widget_risk_insights(risk: dict, widgets: dict) -> dict[str, str]:
         "reducing diversification.",
     )
 
-    hhi = float(risk.get("concentration_hhi") or 0)
-    conc_word = _concentration_word(hhi)
-    spread_note = (
-        "spread your bets further to reduce single-name risk"
-        if hhi >= 0.5
-        else "diversification looks healthy"
+    out["concentration"] = _make_tip(
+        "concentration", _concentration_insight(risk.get("concentration_hhi"))
     )
-    conc_insight = (
-        f"Your book reads {conc_word} (HHI {(hhi * 100):.0f}) — {spread_note}."
-    )
-    out["concentration"] = _make_tip("concentration", conc_insight)
 
     dd = risk.get("max_drawdown_pct")
     if dd:
@@ -541,6 +557,9 @@ def build_local_widget_insights(snapshot: dict[str, Any]) -> dict[str, str]:
     out.update(_widget_exposure_insights(exposure, widgets))
     out.update(_widget_signals_insights(signals, widgets))
     out.update(_widget_markets_insights(markets, widgets))
+    valuation = snapshot.get("valuation") or {}
+    if valuation.get("data_quality") not in (None, "complete"):
+        out["total-return"] = _performance_insight(perf, valuation)
     return {k: out.get(k, "") for k in WIDGET_KEYS if out.get(k)}
 
 
@@ -620,7 +639,9 @@ def _signals_snapshot(
         for ticker, sig in cached_signals.items()
     }
 
-    alloc_map = {h["ticker"]: float(h.get("allocation_pct") or 0) for h in non_watchlist}
+    if any(h.get("allocation_pct") is None for h in non_watchlist):
+        return {"has_data": False}
+    alloc_map = {h["ticker"]: float(h["allocation_pct"]) for h in non_watchlist}
     state = portfolio_state_signature(signals_dict, alloc_map)
 
     buckets = {"add": 0.0, "hold": 0.0, "trim": 0.0}
@@ -678,7 +699,7 @@ def build_analytics_snapshot(db, portfolio_id: int = 1) -> dict[str, Any]:
     total_daily_change = valuation.total_daily_change
     non_watchlist = [h for h in holdings_rows if not h.get("is_watchlist")]
 
-    total_return_pct = valuation.total_return_pct
+    total_return_pct = valuation.total_return_pct if valuation.data_quality == "complete" else None
     prev_value = total_value - total_daily_change
     today_pnl_pct = (
         round(total_daily_change / prev_value * 100, 2) if abs(prev_value) > 0 else 0.0
@@ -727,6 +748,7 @@ def build_analytics_snapshot(db, portfolio_id: int = 1) -> dict[str, Any]:
         "as_of": today,
         "valuation": {
             "data_quality": valuation.data_quality,
+            **getattr(valuation, "cost_coverage", {}),
             "missing_tickers": list(valuation.missing_tickers),
             "priced_position_count": valuation.priced_position_count,
             "expected_position_count": valuation.expected_position_count,

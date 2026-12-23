@@ -27,9 +27,10 @@ a safety backup, then hands off installation. Eligible macOS bundles can be swap
 automatically; when that handoff is unavailable, the DMG opens for manual installation.
 
 <Aside type="tip" title="A verified backup is required">
-Before an update installs, FolioOrb takes a verified backup of your portfolio database and
-your settings. If that backup can't be made, the update is **paused** rather than risking your
-data. After updating, a quiet confirmation notes your holdings came through intact.
+Before installing an update, FolioOrb backs up your portfolio database and settings.
+If the backup fails, the update **pauses**. The version notice tells you which
+version is running. It does not verify your holdings or backup. Review your
+holdings and check **Backup Vault** after updating.
 </Aside>
 
 Every download is checked against the checksums published with the release before it's
@@ -44,18 +45,44 @@ app to exit and before mounting. Missing or changed bytes stop installation.
 ### If an update misbehaves
 
 Open **Settings → Software Update → Restore previous version…** to roll back to the version you
-were on before. FolioOrb requires a verified snapshot of your current data before handoff; that snapshot
-remains available for recovery. You choose whether to also restore your pre-update data. If the app fails to start
-after an update, it offers the rollback for you automatically.
+were on before. FolioOrb saves a verified snapshot of your current data first.
 
-Keeping current data remains the default. If you also choose the earlier data,
+<Aside type="caution" title="Rolling back from 5.16.1 or earlier">
+Older versions can restore the saved `.env` file when you select **Also restore
+my data from before the update**. This can reactivate an API key you changed or
+removed. Leave the data box unchecked to keep your current data and settings.
+</Aside>
+
+#### Rollback in the 5.17.0 source candidate
+
+Leave both boxes unchecked to keep your current data and settings.
+
+**Also restore my data from before the update** selects the earlier database.
+**Also restore my saved settings from before the update** is a separate choice
+available with an earlier database and a saved settings file.
+It replaces the local `.env` file and could reactivate an old Anthropic API key
+on a later launch. Leave it unchecked to keep your current settings, including
+a changed or removed key. Process environment overrides still take precedence.
+
+If you choose the earlier data,
 FolioOrb verifies the previous installer and queues the restore. **Quit and reopen
 FolioOrb** to continue. The current version takes another safety snapshot after
 your last writes, restores the earlier data before opening the database, and
 hands off to the installer. If the installer is missing or has changed before
 restart, current data is retained. If its launch fails after restoration, the
-restore receipt records that the earlier data was restored and installation failed;
-the safety snapshot remains in the Backup Vault.
+Backup Vault receipt records the database and installer outcomes separately.
+The safety snapshot remains in the vault.
+
+If the requested settings are missing, unreadable, changed, or would switch the
+selected database, FolioOrb keeps your active settings. After a database restore
+it pauses the installer so you can review the receipt in **Backup Vault**.
+To proceed with the restored database and current settings, choose **Restore
+Previous Version** again with both boxes unchecked.
+
+Only one restore can be queued. Reopen the same version and profile to finish
+it. A changed database destination, changed backup, or unrecognized older request
+requires fresh confirmation. If a restore was interrupted, check the current
+database and settings first. FolioOrb does not replay the request.
 
 Archived installers must also match their release checksums. Verification may
 require an internet connection. When release signing is configured, the existing

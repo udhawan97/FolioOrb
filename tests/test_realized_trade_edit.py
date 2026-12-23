@@ -1,14 +1,11 @@
-"""A recorded sale can be corrected in place, and its gain always follows.
+"""Financial corrections recompute gain, while nonfinancial edits preserve it.
 
 A realized sale could be deleted but never edited. Correcting a mistyped price
 meant deleting the trade and redoing the share reduction that created it —
 which re-derives the cost basis from the holding as it stands *now*, not as it
 stood at the sale, so the correction could quietly change more than the typo did.
 
-``realized_gain`` is not an input. It is ``(sale_price - avg_cost) *
-shares_sold``, so every edit recomputes it rather than trusting a caller to keep
-it consistent — the one thing a hand-editable gain field would guarantee is a
-ledger that disagrees with its own arithmetic.
+The ledger computes gain only when price, average cost or quantity changes.
 """
 from datetime import date, datetime
 
@@ -137,6 +134,31 @@ def test_an_empty_edit_is_harmless():
     db.refresh(trade)
     assert trade.sale_price == 150.0
     assert trade.realized_gain == 500.0
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"sale_date": "2025-03-02"}, {"shares_sold": 0.5, "sale_price": 10.01, "avg_cost": 10},
+])
+def test_nonfinancial_edits_preserve_prior_rounding(changes):
+    db = make_db()
+    trade = add_trade(db, shares_sold=0.5, sale_price=10.01, avg_cost=10, realized_gain=0)
+    edit(db, trade.id, **changes)
+    db.refresh(trade)
+    assert (trade.shares_sold, trade.sale_price, trade.avg_cost) == (0.5, 10.01, 10)
+    assert trade.realized_gain == 0
+    if "sale_date" in changes:
+        assert trade.created_at.date() == date(2025, 3, 2)
+
+
+def test_partial_corrections_keep_untouched_units_and_use_half_up():
+    db = make_db()
+    trade = add_trade(db, shares_sold=1, sale_price=1, avg_cost=1.005, realized_gain=-0.01)
+    edit(db, trade.id, sale_price=1.01)
+    assert (trade.sale_price, trade.avg_cost, trade.realized_gain) == (1.01, 1.005, 0.01)
+    edit(db, trade.id, avg_cost=1.015)
+    assert (trade.sale_price, trade.avg_cost, trade.realized_gain) == (1.01, 1.015, -0.01)
+    edit(db, trade.id, shares_sold=3)
+    assert (trade.sale_price, trade.avg_cost, trade.realized_gain) == (1.01, 1.015, -0.02)
 
 
 def test_editing_a_missing_trade_is_a_404():

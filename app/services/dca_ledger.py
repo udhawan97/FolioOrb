@@ -49,6 +49,7 @@ def _serialized_write(method):
     def guarded(self, *args, **kwargs):
         write_serialization.begin_financial_write(self.db)
         try:
+            self.db.expire_all()
             return method(self, *args, **kwargs)
         except Exception:
             self.db.rollback()
@@ -720,6 +721,10 @@ class DcaLedger:
                 )
             if holding is None:
                 raise DcaConflictError("The holding changed while applying this buy")
+        if holding.is_watchlist:
+            raise DcaConflictError(
+                f"{plan.ticker} is a research holding. Review it in Manage before applying buys."
+            )
         try:
             holding.shares, holding.avg_cost = dca_service.apply_to_holding(
                 holding.shares or 0.0,
@@ -729,7 +734,6 @@ class DcaLedger:
             )
         except dca_service.DcaArithmeticError as exc:
             raise DcaConflictError(str(exc)) from exc
-        holding.is_watchlist = False
         contribution.status = "applied"
         contribution.applied_holding_id = holding.id
         return holding

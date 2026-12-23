@@ -42,11 +42,27 @@ REALIZED_EXCLUSION_CAVEAT = (
 )
 
 
+def _cost_caveat(coverage):
+    messages = []
+    if coverage.get("missing_cost_tickers"):
+        names = ", ".join(coverage["missing_cost_tickers"])
+        messages.append(f"Average cost is missing for {names}.")
+    if coverage.get("unknown_cost_trade_count"):
+        count = coverage["unknown_cost_trade_count"]
+        messages.append(f"Sales with unknown average cost (all time) — {count}.")
+    if messages:
+        messages.append("Confirm a positive average cost to calculate profit.")
+    return " ".join(messages)
+
+
 def _realized_coverage_rows(writer, data, section=None):
     """Preserve absent fields in older payloads rather than inventing coverage."""
-    for key in ("realized_data_quality", "excluded_realized_trade_count"):
+    for key in (
+        "realized_data_quality", "excluded_realized_trade_count",
+        "missing_cost_tickers", "unknown_cost_trade_count",
+    ):
         if key in data:
-            values = [key, data[key]]
+            values = [key, " | ".join(data[key]) if key == "missing_cost_tickers" else data[key]]
             _write_safe_csv_row(writer, [section, *values] if section else values)
     if data.get("excluded_realized_trade_count"):
         values = ["realized_exclusion_caveat", REALIZED_EXCLUSION_CAVEAT]
@@ -194,6 +210,7 @@ def build_trust_center(
             "key": "prices",
             "label": "Valuation coverage",
             "quality": valuation.data_quality,
+            **valuation.cost_coverage,
             "covered": valuation.priced_position_count,
             "expected": valuation.expected_position_count,
             "missing": list(valuation.missing_tickers),
@@ -202,6 +219,7 @@ def build_trust_center(
             "excluded_realized_trade_count": valuation.excluded_realized_trade_count,
             "realized_data_quality": valuation.realized_data_quality,
             "caveat": " ".join(filter(None, [
+                _cost_caveat(valuation.cost_coverage),
                 "Foreign-priced positions are named separately and excluded from USD totals."
                 if valuation.foreign_currency_tickers else None,
                 (f"{valuation.excluded_realized_trade_count} realized records excluded (all time). "
@@ -279,6 +297,7 @@ def build_trust_center(
         "portfolio_id": portfolio_id,
         "generated_at": _utc_now().isoformat(),
         "overall_quality": overall,
+        **valuation.cost_coverage,
         "excluded_realized_trade_count": valuation.excluded_realized_trade_count,
         "realized_data_quality": valuation.realized_data_quality,
         "reporting_currency": portfolio_valuation.REPORTING_CURRENCY,
@@ -433,8 +452,10 @@ def build_review_report(
         row for row in performance.trades
         if row.get("date") and row["date"][:10] >= cutoff.isoformat()
     ]
-    realized_period = round(sum(float(row["realized_gain"]) for row in trades), 2)
-    portfolio_valuation.require_finite_amounts(realized_period)
+    realized_period = None
+    if all(row["realized_gain"] is not None for row in trades):
+        realized_period = round(sum(row["realized_gain"] for row in trades), 2)
+        portfolio_valuation.require_finite_amounts(realized_period)
     closing_value = valuation.total_value
     value_change = (
         round(closing_value - float(opening["total_value"]), 2)
@@ -477,6 +498,7 @@ def build_review_report(
         "foreign_currency_tickers": list(valuation.foreign_currency_tickers),
         "data_quality": {
             "valuation": valuation.data_quality,
+            **valuation.cost_coverage,
             "excluded_realized_trade_count": valuation.excluded_realized_trade_count,
             "realized_data_quality": valuation.realized_data_quality,
             "history": history_quality,
@@ -668,7 +690,7 @@ def report_html(report: dict) -> str:
         f"<tr><td>{esc(row['ticker'])}</td><td>{esc(row['total_return_pct'])}%</td>"
         f"<td>${esc(row['unrealized_gain'])}</td></tr>"
         for row in report["movers"]
-    ) or "<tr><td colspan='3'>No priced positions available.</td></tr>"
+    ) or "<tr><td colspan='3'>No positions with known returns.</td></tr>"
     theses = "".join(
         f"<li><strong>{esc(row['ticker'])}</strong> — {esc(row['status'])}</li>"
         for row in report["thesis_attention"]
@@ -711,12 +733,12 @@ to {esc(report['period_end'])}</p>
 <p class="muted">Generated locally at {esc(report['generated_at'])}.
 Valuation coverage: {esc(report['data_quality']['valuation'])}.</p>
 <p class="muted">{subtotal}{('Excluded foreign-priced positions: ' + esc(excluded) + '.')
-if excluded else ''} {esc(realized_caveat)}</p>
+if excluded else ''} {esc(realized_caveat)} {esc(_cost_caveat(report['data_quality']))}</p>
 <section class="grid">
 <div class="metric">Current value<b>{money(current['total_value'])}</b></div>
 <div class="metric">Total return
 <b>{total_return}</b></div>
-<div class="metric">Period realized P&amp;L<b>${esc(activity['realized_gain'])}</b></div>
+<div class="metric">Period realized P&amp;L<b>{money(activity['realized_gain'])}</b></div>
 </section>
 <div class="notice"><strong>Value change:</strong> {esc(activity['value_change'])}.
 {esc(activity['value_change_caveat'])}</div>

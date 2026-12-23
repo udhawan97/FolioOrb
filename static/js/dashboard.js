@@ -32,6 +32,13 @@ const formatUsdTiny = (n) => {
     if (value > 0 && value < 0.01) return `$${value.toFixed(4)}`;
     return `$${value.toFixed(2)}`;
 };
+const formatTradeUnitPrice = (n) => {
+    const value = toNumber(n);
+    if (value <= 0) return "Unknown";
+    // Pad ordinary prices only when the recorded unit value stays exact.
+    const padded = value.toFixed(value < 0.01 ? 4 : 2);
+    return `$${Number(padded) === value ? padded : value}`;
+};
 const formatCompactNumber = (n) => {
     const value = toNumber(n);
     const abs = Math.abs(value);
@@ -76,6 +83,15 @@ function formatHoldingMoney(holding, value) {
 function portfolioCoverageComplete(data = latestPortfolioValueData) {
     return !data?.degraded && (!data?.data_quality || data.data_quality === "complete");
 }
+
+function hasCompletePrices(data = latestPortfolioValueData) {
+    if (portfolioCoverageComplete(data)) return true;
+    return data?.data_quality === "partial" && !data.degraded
+        && (data.missing_cost_tickers?.length > 0 || data.unknown_cost_trade_count > 0)
+        && !data.missing_tickers?.length && !data.foreign_currency_tickers?.length
+        && Number.isInteger(data.expected_position_count)
+        && data.priced_position_count === data.expected_position_count;
+}
 const TICKER_PATTERN = /^[A-Z0-9.^-]{1,10}$/;
 // apiErrorMessage lives in core.js, which loads first.
 const formatPercentilePct = (n) => {
@@ -111,6 +127,21 @@ let _trendObserver = null;
 // check, instead of rebuilding a signature string from the price history on
 // every firing just to discover nothing changed.
 const _trendObserverLastHistory = new WeakMap();
+
+// Portfolio IDs can recur after deletion, restore or a profile switch. Never
+// read financial payloads by ID, including during legacy preference migration.
+function clearLegacyPortfolioValues() {
+    try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+            const key = localStorage.key(i);
+            if (/^(?:folioorb|foliosense)-portfolio-value-v[12]:\d+$/.test(key)) {
+                localStorage.removeItem(key);
+            }
+        }
+    } catch (_) { /* Storage may be disabled. Live reads still work. */ }
+}
+
+clearLegacyPortfolioValues();
 
 // One-time localStorage migration for the FolioSenseAI → FolioOrb rebrand. All
 // persisted dashboard preferences moved from a "foliosense-" prefix to a
@@ -1155,7 +1186,7 @@ function _emitScanChips(rowEl) {
         const pct = Number(h.day_change_pct);
         chips.push({ text: `${pct >= 0 ? "+" : ""}${formatPct(pct)}`, cls: pct >= 0 ? "chip-up" : "chip-dn" });
     }
-    if (portfolioCoverageComplete() && isFiniteNumber(h.allocation_pct)) {
+    if (hasCompletePrices() && isFiniteNumber(h.allocation_pct)) {
         chips.push({ text: `${Number(h.allocation_pct).toFixed(1)}%`, cls: "chip-alloc" });
     }
 
@@ -1274,40 +1305,8 @@ function setAiChecking(active, message = "Reading positions", insightsReady = fa
 
 let _portfolioValuePromise = null;
 
-// Stale-while-revalidate: persist the last good portfolio payload so the
-// holdings table + summary cards paint instantly on the next load while fresh
-// prices fetch in the background.
-// Keyed per portfolio so switching never paints the previous portfolio's value.
-function _portfolioValueCacheKey() {
-    // Older payloads omitted unpriced saved rows and cannot safely hydrate this view.
-    return `folioorb-portfolio-value-v2:${PortfolioWorkspace.id}`;
-}
-
-function persistPortfolioValueCache(data) {
-    try {
-        localStorage.setItem(
-            _portfolioValueCacheKey(),
-            JSON.stringify({ ts: Date.now(), data })
-        );
-    } catch (_) { /* quota or private mode — caching is best-effort */ }
-}
-
-function readPortfolioValueCache() {
-    try {
-        const raw = localStorage.getItem(_portfolioValueCacheKey());
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (!parsed || !parsed.data || !Array.isArray(parsed.data.holdings)) return null;
-        return parsed;
-    } catch (_) {
-        return null;
-    }
-}
-
-// Render a portfolio /value payload into the hero cards + holdings table.
-// Shared by the live fetch and the instant cache hydration path.
 function renderPortfolioValueData(data) {
-    const complete = portfolioCoverageComplete(data);
+    const complete = hasCompletePrices(data);
     const unavailable = data.data_quality === "unavailable" && data.holdings.some(h => !h.is_watchlist && Number(h.shares) > 0);
     document.getElementById("total-value").textContent =
         unavailable ? "Unavailable" : formatCompact(data.total_value);
@@ -1315,8 +1314,11 @@ function renderPortfolioValueData(data) {
     if (valueLabel) valueLabel.textContent = complete ? "Total value" : "Known USD value";
     const notice = document.getElementById("portfolio-coverage-notice");
     if (notice) {
-        notice.hidden = complete;
-        notice.textContent = complete ? "" : `${describePortfolioSyncQuality(data).text}. Portfolio allocation, return and change percentages are unavailable.`;
+        const quality = describePortfolioSyncQuality(data);
+        notice.hidden = !quality.isWarning;
+        notice.textContent = quality.isWarning
+            ? `${quality.text}. ${complete ? "Total return is unavailable." : "Portfolio allocation, return and change percentages are unavailable."}`
+            : "";
     }
     document.getElementById("holding-count").textContent =
         data.holdings.filter(h => !h.is_watchlist).length;
@@ -1408,22 +1410,6 @@ function renderPortfolioValueData(data) {
     }
 }
 
-// Paint cached holdings instantly on first load, before the network responds.
-function hydratePortfolioFromCache() {
-    if (_hasLoadedOnce) return false;
-    const cached = readPortfolioValueCache();
-    if (!cached) return false;
-    try {
-        renderPortfolioValueData(cached.data);
-        const subEl = document.getElementById("hud-pop-sync-sub");
-        if (subEl) subEl.textContent = "Showing last saved prices — refreshing…";
-        return true;
-    } catch (err) {
-        console.warn("Portfolio cache hydrate failed:", err);
-        return false;
-    }
-}
-
 function describePortfolioSyncQuality(data = {}) {
     const foreign = Array.isArray(data.foreign_currency_tickers)
         ? data.foreign_currency_tickers.filter(Boolean)
@@ -1448,6 +1434,12 @@ function describePortfolioSyncQuality(data = {}) {
     if (excluded) {
         issues.push(`realized P&L excludes ${excluded} ${excluded === 1 ? "trade" : "trades"} without verified USD sale details`);
     }
+    if (data.missing_cost_tickers?.length) {
+        issues.push(`profit unknown for ${data.missing_cost_tickers.join(", ")}. Save a positive average cost in Manage before changing shares or recording a sale`);
+    }
+    if (data.unknown_cost_trade_count > 0) {
+        issues.push(`realized profit unknown for ${data.unknown_cost_trade_count} past ${data.unknown_cost_trade_count === 1 ? "sale" : "sales"} without a recorded cost`);
+    }
 
     const isPartial = data.data_quality === "partial"
         || data.data_quality === "unavailable"
@@ -1464,9 +1456,11 @@ function describePortfolioSyncQuality(data = {}) {
 
 async function loadPortfolioValue() {
     if (_portfolioValuePromise) return _portfolioValuePromise;
+    const portfolioId = PortfolioWorkspace.id;
     _portfolioValuePromise = (async () => {
     try {
         const data = await PortfolioWorkspace.json("/api/portfolio/value");
+        if (PortfolioWorkspace.id !== portfolioId) return;
 
         // Data arrived — record the sync time and mark success before any rendering
         // that could throw. The catch block only fires for actual network/API failures.
@@ -1505,10 +1499,12 @@ async function loadPortfolioValue() {
             });
         }
 
+        if (_wasLoadedOnce && latestPortfolioValueData?.data_quality !== data.data_quality) {
+            retirePortfolioNarratives();
+        }
         renderPortfolioValueData(data);
-        persistPortfolioValueCache(data);
-
     } catch (err) {
+        if (PortfolioWorkspace.id !== portfolioId) return;
         console.error("Error loading portfolio value:", err);
         if (_hasLoadedOnce) {
             // Refresh failed but we have stale data — keep showing last good sync time
@@ -1520,6 +1516,12 @@ async function loadPortfolioValue() {
             _lastDashboardSyncText = "Sync failed";
             const popUpdatedEl = document.getElementById("hud-pop-updated");
             if (popUpdatedEl) popUpdatedEl.textContent = _lastDashboardSyncText;
+            const subEl = document.getElementById("hud-pop-sync-sub");
+            if (subEl) subEl.textContent = "Portfolio data unavailable. Refresh to try again.";
+            const iconEl = document.getElementById("hud-sync-icon");
+            if (iconEl) iconEl.innerHTML = `<i class="bi bi-exclamation-circle" style="color:var(--bs-warning)"></i>`;
+            const valueEl = document.getElementById("total-value");
+            if (valueEl) valueEl.textContent = "Unavailable";
             const tbody = document.getElementById("holdings-table");
             if (tbody) {
                 tbody.querySelectorAll("tr[data-empty-state]").forEach(r => r.remove());
@@ -1707,7 +1709,7 @@ function validateAllocationPortfolioMath(portfolioImpactToday, grossPortfolioMov
 }
 
 function allocationTooltipMetrics(ticker, value) {
-    if (!portfolioCoverageComplete()) return null;
+    if (!hasCompletePrices()) return null;
     const portfolioHoldings = latestHoldings.filter(isReportingHolding);
     const holding = portfolioHoldings.find(h => h.ticker === ticker);
     const holdingsCount = portfolioHoldings.length;
@@ -2108,7 +2110,7 @@ function renderAllocationFocusPanel(ticker = null, sorted = null, options = {}) 
                     <span class="alloc-focus-ticker">${activeTicker}</span>
                     <span class="alloc-focus-name">${holding.name || intel?.coverage_label || ""}</span>
                 </div>
-                <p class="alloc-focus-sub">${formatHoldingMoney(holding, holding.current_value)} · ${portfolioCoverageComplete() ? `${formatAllocationPct(holding.allocation_pct)} of portfolio` : "Known USD subtotal only"} · ${concentrationNote}</p>
+                <p class="alloc-focus-sub">${formatHoldingMoney(holding, holding.current_value)} · ${hasCompletePrices() ? `${formatAllocationPct(holding.allocation_pct)} of portfolio` : "Known USD subtotal only"} · ${concentrationNote}</p>
             </div>
             <div class="alloc-focus-day">
                 <span>${timeRangeConfig().label}</span>
@@ -2179,7 +2181,7 @@ function renderAllocation() {
                 ${h.ticker}</td>
             <td>${h.shares}</td>
             <td class="text-end">${formatCurrency(h.current_value)}</td>
-            <td class="text-end">${portfolioCoverageComplete() ? formatAllocationPct(h.allocation_pct) : "Unavailable"}</td>
+            <td class="text-end">${hasCompletePrices() ? formatAllocationPct(h.allocation_pct) : "Unavailable"}</td>
         `;
         row.addEventListener("click", () => selectAllocationTicker(h.ticker));
         row.addEventListener("mouseenter", () => renderAllocationFocusPanel(h.ticker, sorted));
@@ -2245,7 +2247,7 @@ function renderAllocation() {
 	                        const val = toNumber(allocationChart.data.datasets[0].data[idx]);
 	                        const pct = allocationTotal > 0 ? (val / allocationTotal * 100).toFixed(1) : "0.0";
 	                        hoveredCenterValue = formatCurrency(val);
-	                        hoveredCenterPct = portfolioCoverageComplete() ? `${pct}%` : "Known USD only";
+	                        hoveredCenterPct = hasCompletePrices() ? `${pct}%` : "Known USD only";
 	                        setAllocationFocus(allocationChart, idx);
 	                    } else {
 	                        hoveredCenterLabel = null;
@@ -2365,40 +2367,34 @@ function renderSnapshotSectorEmpty(message, icon = "bi-hourglass-split") {
     }
 }
 
-// The snapshot strip and the Analytics exposure pane want the same payload.
-// PortfolioWorkspace is what keeps that to one request: whichever asks first pays for
-// it, the other reads the shared promise. Both still keep their own decoded
-// copy, because each renders from it on its own schedule.
+// The snapshot strip and Analytics share the same workspace request.
 async function ensurePortfolioSnapshotExposure() {
     if (cachedPortfolioExposure?.sector_exposure?.length || portfolioSnapshotExposurePromise) return;
-    portfolioSnapshotExposurePromise = PortfolioWorkspace.cached(PORTFOLIO_EXPOSURE_URL)
-        .then(data => {
-            cachedPortfolioExposure = data || cachedPortfolioExposure;
-            // A payload with no sectors in it is worth asking about again — the
-            // prices behind it may still be settling. The hand-rolled cache this
-            // replaced retried on the next render because it kept nothing until
-            // the guard above was satisfied; dropping the shared entry keeps
-            // that, rather than pinning an empty answer for the session.
-            if (!cachedPortfolioExposure?.sector_exposure?.length) {
-                PortfolioWorkspace.invalidate(PORTFOLIO_EXPOSURE_URL);
-            }
-            renderPortfolioSnapshot();
-            return data;
-        })
-        .catch(err => {
-            console.warn("Portfolio snapshot exposure failed:", err);
+    const request = PortfolioWorkspace.cached(PORTFOLIO_EXPOSURE_URL);
+    portfolioSnapshotExposurePromise = request;
+    try {
+        const data = await request;
+        if (request !== portfolioSnapshotExposurePromise) return;
+        cachedPortfolioExposure = data;
+        if (!data?.sector_exposure?.length) {
             renderSnapshotSectorEmpty("Sector mix unavailable", "bi-exclamation-circle");
-        })
-        .finally(() => {
-            portfolioSnapshotExposurePromise = null;
-        });
+            return;
+        }
+        renderPortfolioSnapshot();
+    } catch (err) {
+        if (request !== portfolioSnapshotExposurePromise) return;
+        console.warn("Portfolio snapshot exposure failed:", err);
+        renderSnapshotSectorEmpty("Sector mix unavailable", "bi-exclamation-circle");
+    } finally {
+        if (request === portfolioSnapshotExposurePromise) portfolioSnapshotExposurePromise = null;
+    }
 }
 
 function renderSnapshotSectors(active) {
     const strip = document.getElementById("snapshot-sector-strip");
     const list = document.getElementById("snapshot-sector-list");
     if (!strip || !list) return;
-    if (!portfolioCoverageComplete()) {
+    if (!hasCompletePrices() || cachedPortfolioExposure?.allocation_complete === false) {
         renderSnapshotSectorEmpty("Sector mix unavailable — portfolio USD coverage is incomplete", "bi-exclamation-circle");
         return;
     }
@@ -2941,7 +2937,7 @@ const centerTotalPlugin = {
                 const sv = toNumber(chart.data.datasets[0].data[sidx]);
                 const sp = allocationTotal > 0 ? (sv / allocationTotal * 100).toFixed(1) : "0.0";
                 displayValue = formatCompact(sv);
-                displayPct = portfolioCoverageComplete() ? `${sp}%` : "Known USD only";
+                displayPct = hasCompletePrices() ? `${sp}%` : "Known USD only";
             }
         }
 
@@ -3007,7 +3003,7 @@ const centerTotalPlugin = {
             // Default: compact "TOTAL" label + compact value that fits the hole
             ctx.fillStyle = cssVar("--text-tertiary") || "rgba(235,235,245,0.42)";
             ctx.font = `600 ${9.5 * scale}px -apple-system, 'SF Pro Text', sans-serif`;
-            ctx.fillText(portfolioCoverageComplete() ? "TOTAL" : "KNOWN USD", x, y - (15 * scale) + yShift);
+            ctx.fillText(hasCompletePrices() ? "TOTAL" : "KNOWN USD", x, y - (15 * scale) + yShift);
 
             ctx.fillStyle = cssVar("--text-primary") || "#f5f5f7";
             ctx.font = `700 ${20 * scale}px -apple-system, 'SF Pro Display', sans-serif`;
@@ -3339,25 +3335,19 @@ const formatSignedCurrency = (n) =>
     `${toNumber(n) >= 0 ? "+" : "-"}${formatCurrency(Math.abs(toNumber(n)))}`;
 
 function renderTotalReturn(data) {
-    const tr = toNumber(data.total_return);
-    const cls = colorClass(tr);
-
     const set = (id, html) => {
         const el = document.getElementById(id);
         if (el) el.innerHTML = html;
     };
-    if (!portfolioCoverageComplete(data)) {
-        ["total-return", "total-return-pct", "unrealized-gain"].forEach(id => set(id, "Unavailable"));
-        set("realized-gain", isFiniteNumber(data.realized_gain)
-            ? `<span class="${colorClass(data.realized_gain)}">${formatSignedCurrency(data.realized_gain)}</span>` : "Unavailable");
-        return;
-    }
-    set("total-return", `<span class="${cls}">${formatSignedCurrency(tr)}</span>`);
-    set("total-return-pct", `<span class="${cls}">${formatPct(data.total_return_pct)} all-time</span>`);
-    set("unrealized-gain",
-        `<span class="${colorClass(data.total_unrealized_gain)}">${formatSignedCurrency(data.total_unrealized_gain)}</span>`);
-    set("realized-gain",
-        `<span class="${colorClass(data.realized_gain)}">${formatSignedCurrency(data.realized_gain)}</span>`);
+    const gain = value => isFiniteNumber(value)
+        ? `<span class="${colorClass(value)}">${formatSignedCurrency(value)}</span>` : "Unavailable";
+    const complete = portfolioCoverageComplete(data);
+    set("total-return", gain(complete ? data.total_return : null));
+    set("total-return-pct", complete && isFiniteNumber(data.total_return_pct)
+        ? `<span class="${colorClass(data.total_return_pct)}">${formatPct(data.total_return_pct)} all-time</span>`
+        : "Unavailable");
+    set("unrealized-gain", gain(hasCompletePrices(data) ? data.total_unrealized_gain : null));
+    set("realized-gain", gain(data.realized_gain));
 }
 
 
@@ -3374,7 +3364,8 @@ function describeRealizedQuality(data = {}) {
         0,
         Math.floor(Number(data.excluded_realized_trade_count) || 0),
     );
-    const isPartial = data.realized_data_quality === "partial" || excludedCount > 0;
+    const unknownCost = Math.max(0, Math.floor(Number(data.unknown_cost_trade_count) || 0));
+    const isPartial = data.realized_data_quality === "partial" || excludedCount > 0 || unknownCost > 0;
     if (!isPartial) {
         return {
             isPartial: false,
@@ -3386,25 +3377,30 @@ function describeRealizedQuality(data = {}) {
         };
     }
 
+    const costReason = unknownCost
+        ? `Profit is unknown for ${unknownCost} past ${unknownCost === 1 ? "sale" : "sales"} without a recorded cost.` : "";
     const realizedReason = excludedCount
         ? `${excludedCount} realized ${excludedCount === 1 ? "trade is" : "trades are"} excluded because ${excludedCount === 1 ? "its" : "their"} USD sale details are not verified.`
-        : "Some realized trade history could not be verified.";
+        : unknownCost ? "" : "Some realized trade history could not be verified.";
     const tableReason = excludedCount
         ? `${excludedCount} ${excludedCount === 1 ? "trade is" : "trades are"} excluded because ${excludedCount === 1 ? "its" : "their"} USD sale details are not verified.`
-        : "Some trades could not be verified and are excluded.";
+        : unknownCost ? "" : "Some trades could not be verified and are excluded.";
+    const notice = [tableReason, costReason].filter(Boolean).join(" ");
     return {
         isPartial: true,
         excludedCount,
         performanceTitle: "Performance history unavailable",
-        performanceBody: `${realizedReason} Portfolio performance is unavailable; showing S&P 500 as reference.`,
-        realizedNotice: `Partial realized history — ${tableReason}`,
-        realizedEmpty: `Partial realized history — ${tableReason}`,
+        performanceBody: `${[realizedReason, costReason].filter(Boolean).join(" ")} Portfolio performance is unavailable. Showing S&P 500 as reference.`,
+        realizedNotice: `Partial realized history — ${notice}`,
+        realizedEmpty: `Partial realized history — ${notice}`,
     };
 }
 
 async function loadPnl() {
+    const portfolioId = PortfolioWorkspace.id;
     try {
         const data = await PortfolioWorkspace.json("/api/portfolio/pnl");
+        if (portfolioId !== PortfolioWorkspace.id) return;
         await renderPnlData(data);
     } catch (err) {
         console.warn("Unable to load P&L:", err);
@@ -3675,9 +3671,9 @@ function renderRealizedTable(trades, disclosure = describeRealizedQuality()) {
             <td class="text-secondary small">${day}</td>
             <td class="fw-bold">${escapeHtml(t.ticker)}</td>
             <td class="text-end">${toNumber(t.shares_sold).toFixed(3)}</td>
-            <td class="text-end">${formatCurrency(t.sale_price)}</td>
-            <td class="text-end">${formatCurrency(t.avg_cost)}</td>
-            <td class="text-end ${colorClass(t.realized_gain)}">${formatSignedCurrency(t.realized_gain)}</td>
+            <td class="text-end">${formatTradeUnitPrice(t.sale_price)}</td>
+            <td class="text-end">${formatTradeUnitPrice(t.avg_cost)}</td>
+            <td class="text-end ${valueClass(t.realized_gain)}">${isFiniteNumber(t.realized_gain) ? formatSignedCurrency(t.realized_gain) : "Unknown"}</td>
             <td class="text-end ${valueClass(t.total_return_pct)}">${formatOptionalPct(t.total_return_pct)}</td>
             <td class="text-end">
                 <button class="btn btn-sm btn-outline-danger realized-delete-btn"
@@ -3728,7 +3724,7 @@ function renderRealizedRecap(data) {
     const pctStr = summary.return_pct == null ? "" :
         ` <span class="${valueClass(summary.return_pct)}">(${formatOptionalPct(summary.return_pct)})</span>`;
 
-    const highlight = (label, item, cls) => item
+    const highlight = (label, item, cls) => isFiniteNumber(item?.realized_gain)
         ? `<div class="realized-recap-chip">
                <span class="realized-recap-chip-label">${label}</span>
                <span class="fw-bold">${escapeHtml(item.ticker)}</span>
@@ -3744,7 +3740,7 @@ function renderRealizedRecap(data) {
         <div class="realized-recap-grid">
             <div class="realized-recap-stat realized-recap-stat--hero">
                 <span class="realized-recap-stat-label">${data.year} realized P&amp;L</span>
-                <span class="realized-recap-stat-value ${colorClass(summary.realized_gain)}">${formatSignedCurrency(summary.realized_gain)}${pctStr}</span>
+                <span class="realized-recap-stat-value ${valueClass(summary.realized_gain)}">${isFiniteNumber(summary.realized_gain) ? formatSignedCurrency(summary.realized_gain) : "Unknown"}${pctStr}</span>
             </div>
             <div class="realized-recap-stat">
                 <span class="realized-recap-stat-label">Sales</span>
@@ -3756,7 +3752,9 @@ function renderRealizedRecap(data) {
             </div>
             <div class="realized-recap-stat">
                 <span class="realized-recap-stat-label">Winners / losers</span>
-                <span class="realized-recap-stat-value"><span class="text-success">${toNumber(summary.winners).toFixed(0)}</span> / <span class="text-danger">${toNumber(summary.losers).toFixed(0)}</span></span>
+                <span class="realized-recap-stat-value">${isFiniteNumber(summary.winners) && isFiniteNumber(summary.losers)
+                    ? `<span class="text-success">${toNumber(summary.winners).toFixed(0)}</span> / <span class="text-danger">${toNumber(summary.losers).toFixed(0)}</span>`
+                    : "Unknown"}</span>
             </div>
         </div>
         <div class="realized-recap-highlights">
@@ -3937,7 +3935,7 @@ async function loadProjection() {
         }
 
         const disclaimer = document.getElementById("projection-disclaimer");
-        if (disclaimer) disclaimer.textContent = (portfolioCoverageComplete() ? ""
+        if (disclaimer) disclaimer.textContent = (hasCompletePrices() ? ""
             : "Known USD positions only; unavailable and foreign-priced positions are excluded. ") + (latestProjectionData.disclaimer || "");
 
         if (dashboardZone === "analytics") {
@@ -4822,7 +4820,7 @@ function updateHoldingRow(row, h, index, trendData = {}) {
     setCellHtml(row.querySelector('[data-field="price"]'), escapeHtml(formatHoldingMoney(h, h.current_price)));
     setCellHtml(row.querySelector('[data-field="day"]'), dayChangeHtml(h));
     setCellHtml(row.querySelector('[data-field="value"]'), escapeHtml(formatHoldingMoney(h, h.current_value)));
-    setCellHtml(row.querySelector('[data-field="allocation"]'), portfolioCoverageComplete() ? formatAllocationPct(h.allocation_pct) : "Unavailable");
+    setCellHtml(row.querySelector('[data-field="allocation"]'), hasCompletePrices() ? formatAllocationPct(h.allocation_pct) : "Unavailable");
     setCellHtml(row.querySelector('[data-field="target"]'), renderTargetCell(rec, h));
     setCellHtml(row.querySelector('[data-field="rec"]'), renderAnalystRecCell(rec));
 
@@ -7994,7 +7992,7 @@ function _syncManageHoldModeCard(holdingId, holdClass) {
 
 function _shouldShowBookExposure(ticker) {
     if (!cachedPortfolioExposure?.sector_exposure?.length) return false;
-    if (!portfolioCoverageComplete()) return false;
+    if (!hasCompletePrices()) return false;
     const live = latestHoldings.filter(isReportingHolding);
     if (!live.length) return false;
     const top = live.reduce((a, b) =>
@@ -8105,7 +8103,8 @@ function _collectVerdictContextChips(verdict, ticker) {
         });
     }
 
-    const exp = verdict?.exposure_context;
+    const exp = hasCompletePrices() && cachedPortfolioExposure?.allocation_complete !== false
+        ? verdict?.exposure_context : null;
     if (exp?.sector_already_heavy?.name) {
         const sec = exp.sector_already_heavy;
         chips.push({
@@ -8178,7 +8177,7 @@ function _collectVerdictContextChips(verdict, ticker) {
             tipBody: "You marked this as a core anchor — trim calls are suppressed unless risk is extreme.",
             cls: "verdict-position-chip",
         });
-    } else if (holding && isReportingHolding(holding) && portfolioCoverageComplete()) {
+    } else if (holding && isReportingHolding(holding) && hasCompletePrices()) {
         const alloc = Number(holding.allocation_pct);
         if (alloc >= 12) {
             chips.push({
@@ -10093,6 +10092,9 @@ function refreshDashboardData({
     // double render on load. A refresh is exactly when that entry should stop
     // being reused, so drop the family before the jobs below re-request it.
     PortfolioWorkspace.invalidate(TREND_HISTORY_URL_PREFIX);
+    PortfolioWorkspace.invalidate(PORTFOLIO_EXPOSURE_URL);
+    portfolioSnapshotExposurePromise = null;
+    cachedPortfolioExposure = null;
 
     const refreshButton = document.querySelector(".btn-refresh-data");
     if (animateButton) refreshButton?.classList.remove("is-refreshing");
@@ -10548,6 +10550,24 @@ document.addEventListener("keydown", (e) => {
 const _cachedBriefing = {};
 const _briefingPending = new Set();  // keys with a fetch in flight (dedupe)
 let _briefingActiveMode = null;  // current mode shown in card
+let narrativeGeneration = 0;
+
+function retirePortfolioNarratives() {
+    // A complete-book narrative can no longer describe a partial valuation.
+    // Clear it without automatically requesting a new AI generation.
+    narrativeGeneration++;
+    _briefingPending.clear();
+    for (const key of Object.keys(_cachedBriefing)) delete _cachedBriefing[key];
+    _cachedActionPlan = null;
+    _actionPlanLoading = false;
+    _briefingShowSkeleton(false);
+    _actionPlanShowSkeleton(false);
+    for (const id of ["briefing", "action-plan"]) {
+        const content = document.getElementById(`${id}-content`);
+        if (content) content.textContent = "Portfolio coverage changed. Refresh this card for an updated view.";
+        document.getElementById(`${id}-refresh-btn`)?.classList.remove("is-spinning");
+    }
+}
 
 function _briefingCacheKey(mode, rangeKey = dashboardTimeRange) {
     return `${mode}:${normalizeTimeRange(rangeKey)}`;
@@ -10728,7 +10748,7 @@ function _briefingRenderAi(data) {
         .map(a => `<div class="briefing-insight-item">${_briefingBoldTickers(a)}</div>`)
         .join("");
 
-    const sourceNote = data.source === "local-fallback"
+    const sourceNote = ["local-fallback", "partial-data", "data-unavailable"].includes(data.source)
         ? `<span class="briefing-source-note">Local fallback</span>`
         : (data.from_cache ? `<span class="briefing-source-note">Cached</span>` : "");
 
@@ -10810,6 +10830,7 @@ function _briefingRenderLocal(data) {
 }
 
 async function loadPortfolioBriefing(mode, forceRefresh = false) {
+    const generation = narrativeGeneration;
     const claudeOffline = _isClaudeApiLive === false;
     if (mode === null || mode === undefined) {
         mode = _briefingDefaultMode();
@@ -10840,7 +10861,7 @@ async function loadPortfolioBriefing(mode, forceRefresh = false) {
     const refreshBtn = document.getElementById("briefing-refresh-btn");
     refreshBtn?.classList.add("is-spinning");
 
-    const isCurrent = () =>
+    const isCurrent = () => generation === narrativeGeneration &&
         _briefingActiveMode === mode && normalizeTimeRange(dashboardTimeRange) === rangeKey;
 
     try {
@@ -10848,6 +10869,7 @@ async function loadPortfolioBriefing(mode, forceRefresh = false) {
         if (forceRefresh) params.set("force_refresh", "true");
         const data = await PortfolioWorkspace.json(`/api/ai/portfolio-summary?${params}`);
 
+        if (generation !== narrativeGeneration) return;
         _cachedBriefing[cacheKey] = data;
         if (isCurrent()) {
             _briefingShowSkeleton(false);
@@ -10861,8 +10883,10 @@ async function loadPortfolioBriefing(mode, forceRefresh = false) {
             if (ct) ct.innerHTML = `<span class="briefing-error">Briefing unavailable — refresh to retry.</span>`;
         }
     } finally {
-        _briefingPending.delete(cacheKey);
-        refreshBtn?.classList.remove("is-spinning");
+        if (generation === narrativeGeneration) {
+            _briefingPending.delete(cacheKey);
+            refreshBtn?.classList.remove("is-spinning");
+        }
     }
 }
 
@@ -10906,7 +10930,7 @@ function _renderActionPlan(data) {
     const content = document.getElementById("action-plan-content");
     if (!content || !data) return;
 
-    const isLocal  = data.source === "local-fallback";
+    const isLocal = data.source !== "claude";
     const headline = escapeHtml(data.headline || "");
     const thesis   = escapeHtml(data.thesis   || "");
     const regime   = data.regime || {};
@@ -10970,7 +10994,7 @@ function _renderActionPlan(data) {
         : "";
 
     // ── Local upgrade callout ─────────────────────────────────────────────────
-    const upgradeHtml = isLocal
+    const upgradeHtml = data.source === "local-fallback"
         ? `<div class="ap-upgrade-prompt">
                <i class="bi bi-stars" aria-hidden="true"></i>
                <span>Enable Claude AI for a cross-holding, risk-adjusted read with concrete trade sizing.</span>
@@ -11007,6 +11031,7 @@ function _renderActionPlan(data) {
 }
 
 async function loadActionPlan(forceRefresh = false) {
+    const generation = narrativeGeneration;
     if (_actionPlanLoading && !forceRefresh) return;
 
     if (_cachedActionPlan && !forceRefresh) {
@@ -11030,17 +11055,21 @@ async function loadActionPlan(forceRefresh = false) {
         }
         const data = await PortfolioWorkspace.json(`/api/ai/action-plan?${params}`);
 
+        if (generation !== narrativeGeneration) return;
         _cachedActionPlan = data;
         _actionPlanShowSkeleton(false);
         _renderActionPlan(data);
     } catch (err) {
+        if (generation !== narrativeGeneration) return;
         console.warn("Action plan fetch failed:", err);
         _actionPlanShowSkeleton(false);
         const ct = document.getElementById("action-plan-content");
         if (ct) ct.innerHTML = `<div class="ap-error">Action plan temporarily unavailable — refresh to retry.</div>`;
     } finally {
-        _actionPlanLoading = false;
-        refreshBtn?.classList.remove("is-spinning");
+        if (generation === narrativeGeneration) {
+            _actionPlanLoading = false;
+            refreshBtn?.classList.remove("is-spinning");
+        }
     }
 }
 
@@ -11515,17 +11544,10 @@ async function initDashboard() {
     initTextSizeToggle();
     initDashboardZones();
 
-    // Paint last-known holdings immediately so the table isn't blank while the
-    // live prices fetch; the network response below replaces this in place.
-    const painted = hydratePortfolioFromCache();
-    // Same for the markets strip. Its own load is in the idle phase below, so
-    // without this its shimmer tiles outlast the whole critical-data fetch.
-    hydrateWorldMarketsFromCache();
-
-    // A warm load has already painted, so the splash waits 300ms and usually
-    // never appears; a cold one has nothing on screen and gets it immediately.
+    // The public market strip may paint early. Holdings always come from
+    // this workspace's live response, even on a warm start.
+    const painted = hydrateWorldMarketsFromCache();
     const splash = BootSplash.begin(painted);
-    if (painted) splash.complete("holdings");
 
     // Kick off critical data before heavier UI setup. The splash advances off
     // these same promises — `finally`, not `then`, so a failed fetch still
@@ -12081,6 +12103,7 @@ function openPortfolioManager() {
 function closePortfolioManager() {
     const popover = document.getElementById("portfolioModal");
     if (!popover || !popover.classList.contains("is-visible")) return false;
+    invalidateManageHoldingsLoad();
     popover.classList.remove("is-visible");
     popover.setAttribute("aria-hidden", "true");
     document.body.classList.remove("portfolio-manager-open");
@@ -12350,7 +12373,7 @@ async function deletePortfolioConfirm(id) {
         const res = await PortfolioWorkspace.response(`/api/portfolio/${id}`, { method: "DELETE" });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) { showToast(apiErrorMessage(data, "Couldn't delete portfolio"), "danger"); return; }
-        try { localStorage.removeItem(`folioorb-portfolio-value-v1:${id}`); } catch (_) { /* ignore */ }
+        clearLegacyPortfolioValues();
         if (id === PortfolioWorkspace.id) {
             switchPortfolio(1);  // deleted the active one → drop to the default (reloads)
         } else {
@@ -12402,6 +12425,9 @@ function initPortfolioManager() {
         if (!panel?.contains(e.target)) closePortfolioManager();
     });
     initManageHoldingsSearch();
+    document.getElementById("manage-holdings-retry")?.addEventListener("click", () => {
+        loadManageHoldings({ preserveExisting: true });
+    });
     initCsvImport();
 }
 
@@ -12547,10 +12573,11 @@ function renderManageHoldingCard(h) {
                 </label>
                 <label class="manage-card-field" for="cost-${h.id}">
                     <span class="manage-card-field-label">Avg cost</span>
-                    <input type="number" value="${h.avg_cost || ""}" min="0.01" step="0.01"
+                    <input type="number" value="${h.avg_cost || ""}" min="0" step="any" aria-describedby="manage-cost-hint-${h.id}"
                            class="form-control form-control-sm" id="cost-${h.id}" placeholder="—">
                 </label>
             </div>
+            <p class="small text-secondary mb-0" id="manage-cost-hint-${h.id}" ${isWatchlist || h.shares === 0 || h.avg_cost > 0 ? "hidden" : ""}>Profit unknown. Save a positive average cost before changing shares or recording a sale.</p>
             <p class="small text-secondary mb-0" id="manage-edit-feedback-${h.id}" role="status" hidden></p>
             <div class="manage-card-footer">
                 ${_renderManageHoldModeSection(h)}
@@ -12577,6 +12604,13 @@ function renderManageHoldingsLoading(list) {
 function renderManageHoldingsData(holdings) {
     const list = document.getElementById("manage-holdings-list");
     const empty = document.getElementById("manage-holdings-empty");
+    const error = document.getElementById("manage-holdings-error");
+    if (error && !error.hidden) {
+        if (document.activeElement === document.getElementById("manage-holdings-retry")) {
+            document.getElementById("manage-holdings-search")?.focus();
+        }
+        error.hidden = true;
+    }
     manageHoldingsCache = Array.isArray(holdings) ? holdings : [];
     updateManageStatsPill(manageHoldingsCache);
     if (!list) return;
@@ -12619,23 +12653,34 @@ async function loadManageHoldings({ preserveExisting = false } = {}) {
     if (!list) return;
 
     const requestId = ++manageHoldingsRequestId;
+    const portfolioId = PortfolioWorkspace.id;
     const hasRenderedCards = list.querySelector(".manage-holding-card:not(.manage-holding-card--skeleton)");
     const skipSkeleton = preserveExisting && hasRenderedCards;
     popover?.classList.add("is-loading");
-    if (!skipSkeleton && (!preserveExisting || list.children.length === 0)) {
+    if (!skipSkeleton) {
         renderManageHoldingsLoading(list);
     }
 
     try {
         const data = await PortfolioWorkspace.json("/api/portfolio/holdings");
-        if (requestId !== manageHoldingsRequestId) return;
+        if (requestId !== manageHoldingsRequestId || PortfolioWorkspace.id !== portfolioId) return;
+        if (!Array.isArray(data?.holdings) || (data.portfolio_id != null && data.portfolio_id !== portfolioId)) {
+            throw new Error("Holdings response could not be verified");
+        }
         renderManageHoldingsData(data.holdings);
     } catch (err) {
+        if (requestId !== manageHoldingsRequestId || PortfolioWorkspace.id !== portfolioId) return;
         console.warn("Unable to load manage holdings:", err);
-        if (requestId === manageHoldingsRequestId && !preserveExisting) {
-            list.innerHTML = `<div class="manage-holdings-empty"><p class="manage-empty-title text-danger">Unable to load holdings</p></div>`;
-            list.hidden = false;
+        if (!skipSkeleton) {
+            list.innerHTML = "";
+            list.hidden = true;
         }
+        const error = document.getElementById("manage-holdings-error");
+        if (error) error.hidden = false;
+        const message = document.getElementById("manage-holdings-error-message");
+        if (message) message.textContent = skipSkeleton
+            ? "Could not refresh holdings. Saved values may be out of date. Your drafts remain here."
+            : "Could not load holdings. Retry to see saved positions.";
     } finally {
         if (requestId === manageHoldingsRequestId) popover?.classList.remove("is-loading");
     }
@@ -12658,21 +12703,29 @@ function promptSaleDetails({
         const overlay = document.createElement("div");
         overlay.className = "sale-dialog-overlay";
         const safeTicker = escapeHtml(ticker);
-        const title = isWatchlist
-            ? `Discard ${safeTicker} research position?`
-            : removal
+        const emptyHolding = removal && fromShares === 0;
+        const recordsSale = !isWatchlist && !emptyHolding;
+        const confirmText = isWatchlist ? "Discard research" : emptyHolding ? "Remove holding" : "Record sale";
+        let title, copy;
+        if (isWatchlist) {
+            title = `Discard ${safeTicker} research position?`;
+            copy = "This removes the research position without changing realized P&L or performance.";
+        } else if (emptyHolding) {
+            title = `Remove ${safeTicker}?`;
+            copy = "This holding has zero shares. No sale will be recorded.";
+        } else {
+            title = removal
                 ? `Remove ${safeTicker} and record the sale`
                 : `Record a sale of ${escapeHtml(String(soldQty))} ${safeTicker}`;
-        const copy = isWatchlist
-            ? "This removes the research position without changing realized P&L or performance."
-            : requirePrice
+            copy = requirePrice
                 ? `FolioOrb could not verify a current USD market price for ${safeTicker}. Enter the actual USD sale price, or cancel to keep the holding unchanged.`
                 : `${removal ? "Removing" : "Reducing"} ${safeTicker} from ${escapeHtml(String(fromShares))} to ${escapeHtml(String(toShares))} shares books a realized sale. Enter the actual USD price, or leave it blank to use a verified current USD market quote.`;
-        const fields = isWatchlist ? "" : `
+        }
+        const fields = !recordsSale ? "" : `
             <div class="sale-dialog-fields">
                 <label class="sale-dialog-field">
                     <span>Sale price (USD per share)${requirePrice ? " · required" : ""}</span>
-                    <input type="number" id="sale-price-input" min="0.01" step="0.01"
+                    <input type="number" id="sale-price-input" min="0" step="any"
                            inputmode="decimal" autocomplete="off"
                            placeholder="${requirePrice ? "Enter actual USD price" : "Use verified current USD quote"}">
                 </label>
@@ -12689,7 +12742,7 @@ function promptSaleDetails({
                 ${fields}
                 <div class="sale-dialog-actions">
                     <button type="button" class="btn btn-sm sale-dialog-cancel">Cancel — keep unchanged</button>
-                    <button type="button" class="btn btn-sm btn-warning sale-dialog-confirm">${isWatchlist ? "Discard research" : "Record sale"}</button>
+                    <button type="button" class="btn btn-sm btn-warning sale-dialog-confirm">${confirmText}</button>
                 </div>
             </div>`;
         document.body.appendChild(overlay);
@@ -12709,7 +12762,7 @@ function promptSaleDetails({
             resolve(result);
         }
         function onConfirm() {
-            if (isWatchlist) {
+            if (!recordsSale) {
                 cleanup({});
                 return;
             }
@@ -12768,6 +12821,26 @@ function holdingEditHasDraft(holdingId) {
 function rebaseHoldingEdit(holdingId, holding) {
     const shares = document.getElementById(`shares-${holdingId}`);
     const cost = document.getElementById(`cost-${holdingId}`);
+    manageHoldingsCache = manageHoldingsCache.map(row => row.id === holdingId ? { ...row, ...holding } : row);
+    if (shares && typeof holding.is_watchlist === "boolean" && holding.is_watchlist !== (shares.dataset.watchlist === "true")) {
+        // The badge and destructive action also depend on ownership. Retain
+        // drafts but require fresh user input before sending another edit.
+        clearTimeout(manageAutoSaveTimers.get(holdingId));
+        manageAutoSaveTimers.delete(holdingId);
+        const card = document.getElementById(`manage-row-${holdingId}`);
+        const focused = document.activeElement;
+        card.outerHTML = renderManageHoldingCard(holding);
+        bindManageHoldingInputs(document.getElementById(card.id), holdingId);
+        for (const input of [shares, cost]) {
+            const replacement = document.getElementById(input.id);
+            if (input.value !== input.defaultValue) replacement.value = input.value;
+            if (focused === input) replacement.focus({ preventScroll: true });
+        }
+        updateManageStatsPill(manageHoldingsCache);
+        return;
+    }
+    const hint = document.getElementById(`manage-cost-hint-${holdingId}`);
+    if (hint) hint.hidden = shares?.dataset.watchlist === "true" || holding.shares === 0 || holding.avg_cost > 0;
     // defaultValue can change value on a pristine input; always retain the visible draft.
     for (const [input, value] of [[shares, String(holding.shares)], [cost, holding.avg_cost ? String(holding.avg_cost) : ""]]) {
         if (!input) continue;
@@ -12775,7 +12848,6 @@ function rebaseHoldingEdit(holdingId, holding) {
         input.defaultValue = value;
         input.value = draft;
     }
-    manageHoldingsCache = manageHoldingsCache.map(row => row.id === holdingId ? { ...row, ...holding } : row);
 }
 
 async function readBackHoldingEdit(holdingId, needsRealized) {
@@ -12815,6 +12887,11 @@ async function saveHoldingEdit(holdingId, options) {
             showToast(`Could not confirm the saved state of ${ticker}. No further edit was sent. Edit again to check saved holdings.`, "warning");
             return false;
         }
+        if (card !== document.getElementById(`manage-row-${holdingId}`)) {
+            setManageSaveStatus(holdingId, holdingEditHasDraft(holdingId) ? "draft" : "saved");
+            showToast(`${ticker} ownership changed. Review the updated position before editing again.`, "warning");
+            return false;
+        }
     }
     if (!holdingEditHasDraft(holdingId)) {
         setManageSaveStatus(holdingId, "saved");
@@ -12837,6 +12914,13 @@ async function saveHoldingEdit(holdingId, options) {
         return false;
     }
     const originalShares = Number(sharesInput.defaultValue);
+    if (!isWatchlist && originalShares > 0 && shares !== originalShares && !(Number(costInput.defaultValue) > 0)) {
+        if (!options.viaBlur) return false;
+        sharesInput.value = sharesInput.defaultValue;
+        setManageSaveStatus(holdingId, holdingEditHasDraft(holdingId) ? "draft" : "error");
+        showToast(`Shares unchanged. Save a positive average cost for ${ticker} before changing shares.`, "warning");
+        return false;
+    }
     const isReduction = !isWatchlist && Number.isFinite(originalShares) && shares < originalShares;
     if (isReduction && !options.viaBlur) return true;
 
@@ -12860,6 +12944,7 @@ async function saveHoldingEdit(holdingId, options) {
     const payload = {
         expected_shares: originalShares,
         expected_avg_cost: Number(costInput.defaultValue || 0),
+        expected_is_watchlist: isWatchlist,
     };
     // Empty average cost has always meant no change on this endpoint.
     if (avgCost !== null) payload.avg_cost = avgCost;
@@ -12895,7 +12980,7 @@ async function saveHoldingEdit(holdingId, options) {
             : `Could not confirm whether ${ticker} was updated. No retry was sent; edit again to check saved holdings.`, "warning");
         const feedback = document.getElementById(`manage-edit-feedback-${holdingId}`);
         if (holding && feedback && holdingEditHasDraft(holdingId)) {
-            feedback.textContent = `Saved: ${holding.shares} shares; average cost ${holding.avg_cost || 0}. Your inputs remain unsaved; review them before retrying.`;
+            feedback.textContent = `Saved ${holding.shares} shares at an average cost of ${holding.avg_cost || "unknown"}. Review your unsaved inputs before retrying.`;
         }
         refreshPortfolioMutationInBackground({ includeManageHoldings: false });
         return false;
@@ -13061,7 +13146,6 @@ function applyRemovedHoldingState(holdingId, ticker, { updateHoldings = true } =
         renderHoldings();
     }
     delete latestTrendData[ticker];
-    try { localStorage.removeItem(_portfolioValueCacheKey()); } catch (_) { /* best effort */ }
     document.getElementById(`manage-row-${holdingId}`)?.remove();
     manageHoldingsCache = manageHoldingsCache.filter(h => h.id !== holdingId);
     updateManageStatsPill(manageHoldingsCache);
@@ -13164,6 +13248,11 @@ async function removeHolding(holdingId, ticker, isWatchlist = false) {
         || {};
     const fromShares = Number(holding.shares);
     const fromCost = Number(holding.avg_cost || 0);
+    if (!isWatchlist && fromShares > 0 && fromCost === 0) {
+        showToast(`Save a positive average cost for ${ticker} before recording a sale.`, "warning");
+        document.getElementById(`cost-${holdingId}`)?.focus();
+        return;
+    }
     if (!Number.isFinite(fromShares) || fromShares < 0 || !Number.isFinite(fromCost) || fromCost < 0) {
         showToast(`Reload the saved ${ticker} holding before removing it.`, "warning");
         return;
@@ -13185,7 +13274,7 @@ async function removeHolding(holdingId, ticker, isWatchlist = false) {
                 method: "DELETE",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ ...HoldingRemovalLogic.buildPayload(details),
-                    expected_shares: fromShares, expected_avg_cost: fromCost }),
+                    expected_shares: fromShares, expected_avg_cost: fromCost, expected_is_watchlist: isWatchlist }),
             });
         } finally {
             invalidateManageHoldingsLoad();
@@ -13241,7 +13330,7 @@ async function removeHolding(holdingId, ticker, isWatchlist = false) {
         catch (error) { console.warn("Removal conflict readback failed:", error); }
         setManageSaveStatus(holdingId, saved ? (holdingEditHasDraft(holdingId) ? "draft" : "saved") : "unknown");
         showToast(saved
-            ? `${ticker} changed before removal. Saved: ${saved.shares} shares; average cost ${saved.avg_cost || 0}. Review it and confirm again. No removal was retried.`
+            ? `${ticker} changed before removal. Saved ${saved.shares} shares at an average cost of ${saved.avg_cost || "unknown"}. Review it and confirm again. No removal was retried.`
             : `Could not confirm the changed ${ticker} holding. No removal was retried; check saved holdings before another change.`, "warning");
         refreshPortfolioMutationInBackground({ includeManageHoldings: false });
         return;
@@ -13543,7 +13632,6 @@ async function submitAddHolding(e) {
 
         if (data.id !== undefined && data.id !== null) try {
             const optimisticShares = Number.isFinite(shares) ? shares : 0;
-            const optimisticPrice = avgCost || 0;
             latestHoldings = latestHoldings
                 .filter(h => h.ticker !== ticker)
                 .concat([{
@@ -13551,17 +13639,19 @@ async function submitAddHolding(e) {
                     ticker,
                     name: ticker,
                     shares: optimisticShares,
-                    current_price: optimisticPrice,
+                    current_price: null,
+                    quote_available: false,
+                    reporting_eligible: false,
                     avg_cost: avgCost || 0,
-                    current_value: Math.round(optimisticShares * optimisticPrice * 100) / 100,
-                    cost_basis: Math.round(optimisticShares * (avgCost || 0) * 100) / 100,
-                    unrealized_gain: 0,
-                    unrealized_gain_pct: 0,
+                    current_value: null,
+                    cost_basis: avgCost > 0 ? optimisticShares * avgCost : null,
+                    unrealized_gain: null,
+                    unrealized_gain_pct: null,
                     total_return_pct: null,
-                    day_change: 0,
-                    day_change_pct: 0,
-                    daily_value_change: 0,
-                    allocation_pct: 0,
+                    day_change: null,
+                    day_change_pct: null,
+                    daily_value_change: null,
+                    allocation_pct: null,
                     is_watchlist: isWatchlist,
                     hold_class: "auto",
                 }]);
@@ -13764,15 +13854,16 @@ function initCsvImport() {
     try { csvRecoveryStorage = window.sessionStorage; } catch (_) { /* preview stays read-only */ }
     window.holdingsCsvPreview = createCsvPreview({
         document, workspace: PortfolioWorkspace, storage: csvRecoveryStorage,
-        refresh: async portfolioId => {
+        refresh: async (portfolioId, signal) => {
+            if (signal?.aborted || PortfolioWorkspace.id !== portfolioId) throw new Error("Portfolio changed");
             invalidateManageHoldingsLoad();
             const requestId = manageHoldingsRequestId;
-            const data = await PortfolioWorkspace.json("/api/portfolio/holdings");
-            if (requestId !== manageHoldingsRequestId || PortfolioWorkspace.id !== portfolioId
+            const data = await PortfolioWorkspace.json("/api/portfolio/holdings", { signal });
+            if (signal?.aborted || requestId !== manageHoldingsRequestId || PortfolioWorkspace.id !== portfolioId
                 || data.portfolio_id !== portfolioId
                 || !Array.isArray(data.holdings)) throw new Error("Portfolio refresh could not be verified");
             renderManageHoldingsData(data.holdings);
-            refreshPortfolioMutationInBackground();
+            refreshPortfolioMutationInBackground({ includeManageHoldings: false });
         },
     });
     input.addEventListener("change", () => {

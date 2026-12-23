@@ -11,7 +11,7 @@ import hashlib
 import io
 import json
 from datetime import datetime, timezone
-from decimal import Decimal, DecimalException, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from sqlalchemy.orm import Session
@@ -26,6 +26,7 @@ from app.models import (
 )
 from app.schema_meta import SCHEMA_VERSION
 from app.services import financial_currency
+from app.services.cost_basis import SALE_PRECISION, has_average_cost, sale_cents, sale_decimal
 from app.services.holdings_csv import escape_csv_cell
 from app.version import __version__
 
@@ -34,7 +35,12 @@ MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MIN_RECAP_YEAR = 1900
 RECAP_LIMITATION = (
     "Average-cost recap only; not a tax form. Excludes non-USD or ambiguous sales, "
-    "lots, fees, holding periods, wash sales, and tax classification."
+    "lots, fees, holding periods, wash sales, and tax classification. "
+    "Proceeds and basis are rounded independently. Gains use recorded values."
+)
+UNKNOWN_COST_LIMITATION = (
+    "Missing average cost. Basis and profit are unknown until a positive cost is recorded. "
+    + RECAP_LIMITATION
 )
 
 
@@ -60,27 +66,15 @@ def _csv_bytes(columns: tuple[str, ...], rows: list[dict]) -> bytes:
     return ("\ufeff" + buffer.getvalue()).encode("utf-8")
 
 
-def _stored_decimal(value) -> Decimal:
-    """Reject corrupt stored financial facts instead of exporting NaN or infinity."""
-    try:
-        number = Decimal(str(value if value is not None else 0))
-    except (DecimalException, TypeError, ValueError) as exc:
-        raise ValueError("Stored sale facts must be finite numbers") from exc
-    if not number.is_finite():
-        raise ValueError("Stored sale facts must be finite numbers")
-    return number
-
-
-def _money(value) -> Decimal:
-    return _stored_decimal(value).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP
-    )
-
-
 def _decimal_value(value, places: int) -> Decimal:
-    number = _stored_decimal(value)
+    number = sale_decimal(value)
     quantizer = Decimal(1).scaleb(-places)
     return number.quantize(quantizer, rounding=ROUND_HALF_UP)
+
+
+def _unit_price(value: Decimal) -> Decimal:
+    rounded = _decimal_value(value, 4)
+    return rounded if rounded == value else value
 
 
 def build_realized_recap_csv(
@@ -111,18 +105,30 @@ def build_realized_recap_csv(
         trade for trade in trades
         if trade.created_at is not None and trade.created_at.year == year
     ]
+    with localcontext(prec=SALE_PRECISION):
+        return _recap_csv(portfolio, year, selected)
+
+
+def _recap_csv(portfolio: Portfolio, year: int, selected: list[RealizedTrade]) -> bytes:
     rows = []
     total_proceeds = Decimal("0.00")
     total_basis = Decimal("0.00")
     total_gain = Decimal("0.00")
+    missing_cost = False
     for trade in selected:
-        shares = _stored_decimal(trade.shares_sold)
-        proceeds = _money(shares * _stored_decimal(trade.sale_price))
-        basis = _money(shares * _stored_decimal(trade.avg_cost))
-        gain = proceeds - basis
+        shares = sale_decimal(trade.shares_sold)
+        price = sale_decimal(trade.sale_price)
+        proceeds = sale_cents(shares * price)
         total_proceeds += proceeds
-        total_basis += basis
-        total_gain += gain
+        cost = sale_decimal(trade.avg_cost)
+        if cost > 0:
+            basis = sale_cents(shares * cost)
+            gain = sale_cents(sale_decimal(trade.realized_gain))
+            total_basis += basis
+            total_gain += gain
+        else:
+            basis = gain = None
+            missing_cost = True
         rows.append({
             "row_type": "trade",
             "portfolio_id": portfolio.id,
@@ -131,13 +137,13 @@ def build_realized_recap_csv(
             "sale_date_utc": trade.created_at.date().isoformat(),
             "ticker": trade.ticker,
             "shares_sold": _decimal_value(trade.shares_sold, 8),
-            "sale_price_usd": _decimal_value(trade.sale_price, 4),
-            "average_cost_usd": _decimal_value(trade.avg_cost, 4),
+            "sale_price_usd": _unit_price(price),
+            "average_cost_usd": _unit_price(cost) if cost > 0 else None,
             "proceeds_usd": proceeds,
             "average_cost_basis_usd": basis,
             "realized_gain_usd": gain,
-            "basis_method": "average_cost_recap",
-            "limitations": RECAP_LIMITATION,
+            "basis_method": "average_cost_recap" if cost > 0 else "unknown",
+            "limitations": RECAP_LIMITATION if cost > 0 else UNKNOWN_COST_LIMITATION,
         })
     rows.append({
         "row_type": "total",
@@ -150,10 +156,10 @@ def build_realized_recap_csv(
         "sale_price_usd": "",
         "average_cost_usd": "",
         "proceeds_usd": total_proceeds,
-        "average_cost_basis_usd": total_basis,
-        "realized_gain_usd": total_gain,
-        "basis_method": "average_cost_recap",
-        "limitations": RECAP_LIMITATION,
+        "average_cost_basis_usd": None if missing_cost else total_basis,
+        "realized_gain_usd": None if missing_cost else total_gain,
+        "basis_method": "unknown" if missing_cost else "average_cost_recap",
+        "limitations": UNKNOWN_COST_LIMITATION if missing_cost else RECAP_LIMITATION,
     })
     columns = (
         "row_type", "portfolio_id", "portfolio_name", "year_utc",
@@ -228,7 +234,8 @@ def _model_rows(db: Session) -> list[tuple[str, tuple[str, ...], list[dict]]]:
         ), [{
             "id": row.id, "portfolio_id": row.portfolio_id, "ticker": row.ticker,
             "shares_sold": row.shares_sold, "sale_price": row.sale_price,
-            "avg_cost": row.avg_cost, "realized_gain": row.realized_gain,
+            "avg_cost": row.avg_cost,
+            "realized_gain": row.realized_gain if has_average_cost(row.avg_cost) else None,
             "sale_currency": row.sale_currency,
             "sale_price_source": row.sale_price_source,
             "created_at_utc": _utc_text(row.created_at),
@@ -330,6 +337,7 @@ def build_portable_archive(db: Session) -> bytes:
         ],
         "warnings": [
             "This ZIP contains sensitive human-readable portfolio records.",
+            "A zero average cost means unknown cost. Sale gains with missing cost are blank.",
             "It is an export for inspection and portability, not a FolioOrb restore file.",
         ],
     }

@@ -4,7 +4,6 @@ Each class here covers one definition that used to exist in two or three places
 with drifting behaviour: what a usable price is, what a ticker looks like, how
 concentration is banded, and how a return series is annualised.
 """
-import math
 
 import numpy as np
 import pytest
@@ -70,9 +69,7 @@ class TestAllocationPercents:
             {"GOOD": {"current_price": 50.0},
              "BAD": {"current_price": float("nan")}},
         )
-        assert all(math.isfinite(pct) for pct in alloc.values())
-        assert alloc["GOOD"] == 100.0
-        assert alloc["BAD"] == 0.0
+        assert alloc == {}, "never normalize the priced subset of an incomplete portfolio"
 
     def test_an_entirely_unpriced_book_yields_no_weights(self):
         alloc = verdict_pipeline._allocation_pcts(  # pylint: disable=protected-access

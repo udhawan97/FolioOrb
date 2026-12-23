@@ -21,7 +21,7 @@ from app.schemas import (
 from app.config import settings
 from app.services.stock_service import (
     get_all_quotes,
-    get_stock_data,
+    get_sale_quote,
     ticker_shape_is_safe,
     validate_ticker_symbol,
 )
@@ -31,10 +31,12 @@ from app.services import holdings_csv
 from app.services import holdings_preview, csv_confirmation
 from app.services import holdings_repository
 from app.services import portfolio_lifecycle
+from app.services import portfolio_planning
 from app.services import portfolio_valuation
 from app.services import realized_sales
 from app.services import verdict_pipeline
 from app.services import write_serialization
+from app.services.cost_basis import has_average_cost
 from app.services.earnings_radar import get_earnings_events
 from app.services.dividend_income import compute_portfolio_income
 from app.services.etf_overlap import compute_etf_overlap
@@ -574,6 +576,7 @@ def _prefetch_reduction_quote(
     needs_quote = bool(
         preview
         and not preview.is_watchlist
+        and has_average_cost(preview.avg_cost)
         and new_shares < float(preview.shares or 0.0)
     )
     ticker = str(preview.ticker) if needs_quote else ""
@@ -583,7 +586,7 @@ def _prefetch_reduction_quote(
     if not needs_quote:
         return {}
     try:
-        return get_stock_data(ticker) or {}
+        return get_sale_quote(ticker) or {}
     except Exception:  # pylint: disable=broad-exception-caught
         # RealizedSaleLedger maps unavailable or invalid cached quotes to the
         # same actionable 409 as a live loader failure.
@@ -599,9 +602,9 @@ def _require_editable_holding(
     explicit state-only request. Active owned positions cannot be archived by a
     state-only update, and removed owned positions cannot be revived or edited.
     """
-    state_only_watchlist_change = bool(
-        holding.is_watchlist
-        and data.model_fields_set - {"expected_shares", "expected_avg_cost"} == {"is_active"}
+    expected = {"expected_shares", "expected_avg_cost", "expected_is_watchlist"}
+    state_only_watchlist_change = (
+        holding.is_watchlist and data.model_fields_set - expected == {"is_active"}
     )
     if state_only_watchlist_change:
         return
@@ -631,7 +634,11 @@ def _require_holding_preconditions(
     db: Session, holding: Holding, data: HoldingUpdate | HoldingRemoval
 ) -> None:
     """Check the client's saved baseline while the financial writer is reserved."""
-    if any(
+    ownership_changed = (
+        data.expected_is_watchlist is not None
+        and data.expected_is_watchlist != bool(holding.is_watchlist)
+    )
+    if ownership_changed or any(
         expected is not None and expected != float(stored or 0.0)
         for expected, stored in (
             (data.expected_shares, holding.shares),
@@ -646,6 +653,25 @@ def _require_holding_preconditions(
                 "message": (
                     "This holding changed after you loaded it. No edit or sale was saved; "
                     "refresh its saved values and review your changes again."
+                ),
+            },
+        )
+
+    requested_shares = data.shares if isinstance(data, HoldingUpdate) else 0
+    if (
+        not holding.is_watchlist and holding.shares > 0
+        and requested_shares is not None and requested_shares != holding.shares
+        and not has_average_cost(holding.avg_cost)
+    ):
+        ticker = holding.ticker
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "cost_basis_required",
+                "message": (
+                    f"Save a positive average cost for {ticker} before changing shares "
+                    "or recording a sale."
                 ),
             },
         )
@@ -716,6 +742,9 @@ def update_holding(
                 },
             ) from exc
 
+    portfolio_planning.reconcile_returning_target(
+        db, holding, is_watchlist=data.is_watchlist, shares=data.shares,
+    )
     # Only update fields that were actually provided (not None)
     if data.shares is not None:
         holding.shares = data.shares
@@ -823,20 +852,10 @@ def update_realized_trade(
     db: Session = Depends(get_db),
     portfolio_id: int = 1,
 ):
-    """Correct one recorded sale in place, re-deriving its realized gain.
+    """Correct one sale owned by this portfolio using its recorded facts.
 
-    Deleting the trade and redoing the share reduction was the only way to fix a
-    mistyped price, and it re-reads the cost basis from the holding as it stands
-    now rather than as it stood at the sale — so the correction could move more
-    than the typo did. Editing the row touches only what the caller named.
-
-    ``realized_gain`` is never accepted from the caller. It is recomputed from
-    whichever of the three inputs survive the edit, so the ledger cannot hold a
-    gain that contradicts its own numbers.
-
-    Scoped by ``portfolio_id`` for the same reason the delete path is: resolving
-    a row by primary key alone lets a request scoped to one portfolio rewrite
-    another portfolio's trade.
+    Only a change in price, average cost or shares re-derives the gain. A date
+    change alone preserves the original amount, including historical rounding.
     """
     try:
         trade = realized_sales.RealizedSaleLedger(db, portfolio_id).correct(
@@ -904,7 +923,10 @@ def get_portfolio_value(portfolio_id: int = 1, db: Session = Depends(get_db)):
     performance history builds up passively as the dashboard is used.
     """
     _require_portfolio(portfolio_id, db)
-    valuation = portfolio_valuation.evaluate(db, portfolio_id, record_snapshot=True)
+    try:
+        valuation = portfolio_valuation.evaluate(db, portfolio_id, record_snapshot=True)
+    except portfolio_valuation.PortfolioChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     result = valuation.holdings
     daily_ranked = [
         holding for holding in result
@@ -915,6 +937,7 @@ def get_portfolio_value(portfolio_id: int = 1, db: Session = Depends(get_db)):
 
     return {
         "degraded": valuation.degraded,
+        **valuation.cost_coverage,
         "data_quality": valuation.data_quality,
         "missing_tickers": list(valuation.missing_tickers),
         "foreign_currency_tickers": list(valuation.foreign_currency_tickers),
@@ -971,6 +994,7 @@ def get_pnl(portfolio_id: int = 1, db: Session = Depends(get_db)):
     performance = portfolio_valuation.load_performance(db, portfolio_id)
     return {
         "realized_gain": performance.realized_gain,
+        "unknown_cost_trade_count": performance.unknown_cost_trade_count,
         "trades": performance.trades,
         "history": performance.history,
         "excluded_realized_trade_count": performance.excluded_realized_trade_count,
@@ -1010,8 +1034,10 @@ def get_realized_summary(
     recap = build_realized_recap(trades, year=year)
     recap["portfolio_id"] = portfolio_id
     recap["excluded_realized_trade_count"] = len(stored_trades) - len(trades)
+    recap["unknown_cost_trade_count"] = sum(not has_average_cost(t.avg_cost) for t in trades)
     recap["realized_data_quality"] = (
-        "partial" if len(stored_trades) != len(trades) else "complete"
+        "partial" if len(stored_trades) != len(trades) or recap["unknown_cost_trade_count"]
+        else "complete"
     )
     return recap
 

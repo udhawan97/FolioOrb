@@ -414,7 +414,8 @@ def test_matching_or_omitted_removal_guards_preserve_sale_behavior(db, api_clien
     assert db.query(RealizedTrade).count() == 1
     trade = db.query(RealizedTrade).one()
     assert trade.shares_sold == 10
-    assert trade.avg_cost == round(3.125, 2)  # Existing sale storage policy is unchanged.
+    assert trade.avg_cost == 3.125
+    assert trade.realized_gain == 1468.75
 
 
 @pytest.mark.parametrize("field", ["expected_shares", "expected_avg_cost"])

@@ -126,7 +126,10 @@ straight back in.
 **Current source builds — review, then confirm.** Open **Import CSV → Preview CSV…** to
 inspect up to 200 strict template rows for the selected portfolio, 25 rows per page. The table
 shows proposed persisted values and duplicate/validation/provider reasons. Cost 0 means an
-unknown cost under the existing storage convention; unset thesis cadence is shown as —.
+unknown cost. For a positive position with no known cost, FolioOrb preserves the quoted
+value and marks profit unavailable. Save a positive average cost in **Manage** before
+selling shares or combining purchases. The app keeps the original facts for historical
+sales. An unset thesis cadence is shown as —.
 Unrecognized research flags still become false. Entered shares and costs, and shares
 multiplied by average cost, must be finite. Confirmation also checks stored financial totals
 before committing. Preview does not calculate or approve portfolio totals.

@@ -314,7 +314,7 @@ window.ReviewOrbit = (() => {
         const data = state.trust;
         if (!data) return;
         $("review-orbit-mark")?.setAttribute("data-quality", data.overall_quality);
-        $("review-trust-principle").textContent = data.principle;
+        $("review-trust-principle").textContent = [data.principle, costCoverage(data)].filter(Boolean).join(" ");
         $("review-trust-grid").innerHTML = data.areas.map(area => {
             const coverage = area.expected === null || area.expected === undefined
                 ? `${area.covered} local records`
@@ -738,10 +738,24 @@ window.ReviewOrbit = (() => {
         }
     }
 
+    function costCoverage(data) {
+        const tickers = data?.missing_cost_tickers || [];
+        const count = data?.unknown_cost_trade_count;
+        const issues = [];
+        if (tickers.length) issues.push(`Profit unknown for ${tickers.join(", ")}. Save a positive average cost in Manage before changing shares or recording a sale.`);
+        if (Number.isInteger(count) && count > 0) {
+            issues.push(`Profit unknown for ${count} past ${count === 1 ? "sale" : "sales"} without a recorded cost (all time).`);
+        }
+        return issues.join(" ");
+    }
+
     function realizedExclusion(data) {
         const count = data?.excluded_realized_trade_count;
-        if (!Number.isInteger(count) || count <= 0) return "";
-        return html`<p class="review-disclosure">${count} realized records excluded from USD returns (all time): non-USD or unsupported currency/price provenance.
+        const costs = costCoverage(data);
+        const excluded = Number.isInteger(count) && count > 0
+            ? `${count} realized records excluded from USD returns (all time) due to non-USD or unsupported currency/price provenance.` : "";
+        if (!costs && !excluded) return "";
+        return html`<p class="review-disclosure">${[costs, excluded].filter(Boolean).join(" ")}
             <button type="button" class="btn btn-sm btn-outline-secondary" onclick="window.ReviewOrbit.activateTab('trust')">View Trust Center</button></p>`;
     }
 
@@ -1238,16 +1252,38 @@ window.ReviewOrbit = (() => {
         if (status && pending?.name) {
             status.hidden = false;
             status.textContent = `Restore ${pending.name} is queued for the next clean restart.`;
+            if (pending.kind === "rollback") {
+                status.textContent += pending.restore_settings
+                    ? " Saved settings will also be requested."
+                    : " Current settings will be kept.";
+            }
+        } else if (status && restore?.status === "interrupted") {
+            status.hidden = false;
+            status.textContent = "Restore interrupted. Check your data and settings before making a fresh choice. FolioOrb will not repeat the restore.";
         } else if (status && restore) {
             status.hidden = false;
             status.textContent = restore.status === "restored"
-                ? `Restored ${restore.name} successfully. A safety copy of the previous database was kept.`
-                : `The restore of ${restore.name} failed before replacing the live database.`;
+                ? `Restored ${restore.name} successfully.`
+                : `The restore of ${restore.name || "the snapshot"} failed before replacing the live database. Review the backup and current profile before confirming again.`;
+            if (restore.status === "restored" && restore.safety_backup) {
+                status.textContent += ` Safety copy of the previous database: ${restore.safety_backup}.`;
+            }
             if (restore.status === "restored" && restore.installer_status === "failed") {
                 status.textContent += " The database was restored, but the previous installer could not be launched.";
+            } else if (restore.installer_status === "pending") {
+                status.textContent += " Installer launch could not be confirmed.";
+            } else if (restore.installer_status === "installing") {
+                status.textContent += " The previous installer was launched.";
             }
             if (restore.environment_status === "failed") {
                 status.textContent += " Saved settings could not be restored.";
+            } else if (restore.environment_status === "restored") {
+                status.textContent += " Saved settings were restored. They apply on a fresh launch unless overridden.";
+            } else if (restore.environment_status === "preserved") {
+                status.textContent += " Current settings were kept.";
+            }
+            if (restore.installer_status === "held") {
+                status.textContent += " Installer paused. Check your current settings. To install the previous version with the restored database, choose Restore Previous Version with both boxes unchecked.";
             }
         } else if (status) {
             status.hidden = true;
@@ -1418,15 +1454,22 @@ window.ReviewOrbit = (() => {
         return true;
     }
 
-    async function reconcileRestoreAfterUnknownResponse(name) {
+    async function reconcileRestoreAfterUnknownResponse(name, conflict = false) {
         try {
             const backups = await PortfolioWorkspace.json("/api/review/backups");
             state.backups = backups;
             state.loaded.add("backups");
             renderBackups();
-            if (backups.pending_restore?.name === name) {
+            if (!conflict && backups.pending_restore?.name === name && backups.pending_restore.kind !== "rollback") {
                 clearRestoreConfirmation();
                 const message = `Restore ${name} was queued, but its confirmation response was interrupted. Restart FolioOrb to finish.`;
+                live(message);
+                showToast(message, "warning");
+                return;
+            }
+            if (backups.pending_restore) {
+                clearRestoreConfirmation();
+                const message = "A restore is already queued. Review Backup Vault before restarting.";
                 live(message);
                 showToast(message, "warning");
                 return;
@@ -1468,6 +1511,10 @@ window.ReviewOrbit = (() => {
         } catch (error) {
             if (!Number.isInteger(error?.status)) {
                 await reconcileRestoreAfterUnknownResponse(name);
+                return;
+            }
+            if (error.status === 409) {
+                await reconcileRestoreAfterUnknownResponse(name, true);
                 return;
             }
             restoreConfirmation.fail();

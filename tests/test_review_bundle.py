@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.models import Base, Holding, Portfolio, PortfolioSnapshot
 from app.services import review_bundle
+from app.version import __version__
 
 
 def _quotes(tickers: list[str]) -> list[dict]:
@@ -144,7 +145,7 @@ def test_bundle_reuses_one_quote_snapshot_and_hashes_every_receipt(db):
         ]
         assert all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist())
         manifest = json.loads(archive.read("manifest.json"))
-        assert manifest["app_version"] == "5.16.1"
+        assert manifest["app_version"] == __version__
         assert manifest["generated_at_utc"] == "2026-08-25T21:30:00Z"
         assert manifest["reporting_currency"] == "USD"
         assert manifest["foreign_currency_tickers"] == ["VOD.L"]
@@ -171,7 +172,7 @@ def test_bundle_reuses_one_quote_snapshot_and_hashes_every_receipt(db):
         "integrity_note": review_bundle.INTEGRITY_ONLY_NOTE,
         "manifest": {
             "format_version": 1,
-            "app_version": "5.16.1",
+            "app_version": __version__,
             "generated_at_utc": "2026-08-25T21:30:00Z",
             "portfolio_id": 1,
             "period": "month",

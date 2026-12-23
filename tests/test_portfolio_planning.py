@@ -1,9 +1,14 @@
-"""Target, rehearsal, and all-books contracts stay scoped and read-only."""
+"""Portfolio targets stay scoped and rehearsals and all-books reads never write."""
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import threading
 
 import pytest
+from sqlalchemy import event
 
-from app.models import Holding, Portfolio, PortfolioSnapshot
+from app.models import Holding, Portfolio, PortfolioSnapshot, RealizedTrade
+from app.routers import portfolio as portfolio_router
+from app.schemas import HoldingUpdate
 from app.services import portfolio_planning
 
 
@@ -61,6 +66,112 @@ def test_targets_are_atomic_portfolio_scoped_and_never_normalized(db):
 
     stored = {row.id: row.target_weight_bps for row in db.query(Holding).all()}
     assert stored == {1: 6000, 2: 3500, 3: None}
+
+
+def _edit(db, holding_id=1, **changes):
+    return portfolio_router.update_holding(holding_id, HoldingUpdate(**changes), db)
+
+
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("saved,other,expected", [
+    (10_000, 10_000, None),
+    (4_000, 6_001, None),
+    (4_000, 6_000, 4_000),
+    (4_000, 5_000, 4_000),
+    (0, 10_000, 0),
+    (None, 10_000, None),
+])
+def test_research_return_preserves_only_compatible_targets(db, archived, saved, other, expected):
+    _seed_positions(db)
+    db.add_all([
+        Portfolio(id=2, name="Other book"),
+        Holding(id=4, portfolio_id=2, ticker="AAPL", shares=1, avg_cost=1,
+                target_weight_bps=10_000),
+    ])
+    db.commit()
+    portfolio_planning.replace_targets(db, 1, [(1, saved), (2, None)])
+    _edit(db, is_watchlist=True)
+    if archived:
+        _edit(db, is_active=False)
+        _edit(db, is_active=True)
+    portfolio_planning.replace_targets(db, 1, [(2, other)])
+    _edit(db, notes="Still researching")
+    assert db.get(Holding, 1).target_weight_bps == saved
+    _edit(db, is_watchlist=False)
+
+    plan = portfolio_planning.build_target_plan(
+        db, 1, quote_loader=_quotes({"AAPL": 100, "MSFT": 200})
+    )
+    assert [row["target_weight_bps"] for row in plan["items"]] == [expected, other]
+    total = (expected or 0) + other
+    assert plan["target_total_bps"] == total and plan["remaining_bps"] == 10_000 - total
+    complete = expected is not None and total == 10_000
+    assert plan["complete"] is plan["drift_available"] is complete
+    drifts = [5_000 - expected, 5_000 - other] if complete else [None, None]
+    assert [row["drift_bps"] for row in plan["items"]] == drifts
+    assert db.get(Holding, 4).target_weight_bps == 10_000
+    assert db.query(RealizedTrade).count() == 0
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_empty_research_target_rechecked_when_shares_become_eligible(db, separate):
+    _seed_positions(db)
+    db.get(Holding, 3).target_weight_bps = 1
+    db.commit()
+    portfolio_planning.replace_targets(db, 1, [(1, 4_000), (2, 6_000)])
+    if separate:
+        _edit(db, 3, is_watchlist=False)
+        assert db.get(Holding, 3).target_weight_bps == 1
+        _edit(db, 3, shares=1, avg_cost=1)
+    else:
+        _edit(db, 3, is_watchlist=False, shares=1, avg_cost=1)
+    snapshot = portfolio_planning.target_snapshot(db, 1)
+    assert [row["target_weight_bps"] for row in snapshot["items"]] == [4_000, 6_000, None]
+
+
+@pytest.mark.parametrize("return_first", [False, True])
+def test_research_return_and_target_replacement_serialize(session_factory, return_first):
+    def return_holding(db):
+        _edit(db, is_watchlist=False)
+
+    def reassign(db):
+        portfolio_planning.replace_targets(db, 1, [(2, 10_000)])
+
+    first_locked = threading.Event()
+    second_attempt = threading.Event()
+    with session_factory() as first, session_factory() as second:
+        _seed_positions(first)
+        portfolio_planning.replace_targets(first, 1, [(1, 10_000), (2, 0)])
+        _edit(first, is_watchlist=True)
+        stale = second.get(Holding, 1)
+        assert stale.is_watchlist
+
+        @event.listens_for(first, "before_flush", once=True)
+        def pause_first(*_args):
+            first_locked.set()
+            assert second_attempt.wait(5)
+
+        @event.listens_for(second.get_bind(), "before_cursor_execute")
+        def detect_second(_conn, _cursor, statement, *_args):
+            if first_locked.is_set() and statement == "BEGIN IMMEDIATE":
+                second_attempt.set()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(return_holding if return_first else reassign, first)
+            assert first_locked.wait(5)
+            b = pool.submit(reassign if return_first else return_holding, second)
+            a.result(timeout=10)
+            if return_first:
+                with pytest.raises(ValueError, match="every eligible"):
+                    b.result(timeout=10)
+            else:
+                b.result(timeout=10)
+
+    with session_factory() as reader:
+        snapshot = portfolio_planning.target_snapshot(reader, 1)
+        assert snapshot["target_total_bps"] == 10_000
+        expected = [10_000, 0] if return_first else [None, 10_000]
+        assert [row["target_weight_bps"] for row in snapshot["items"]] == expected
 
 
 def test_targets_reject_foreign_ineligible_boolean_and_out_of_range_ids(db):

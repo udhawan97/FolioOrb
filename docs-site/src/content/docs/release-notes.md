@@ -9,7 +9,15 @@ The full changelog lives in
 [`RELEASE_NOTES.md`](https://github.com/udhawan97/FolioOrb/blob/main/RELEASE_NOTES.md)
 in the repository. Proposed source changes are separate from the current stable highlights.
 
-## Proposed for the next release — unpublished source candidate
+## v5.17.0 · Source candidate
+
+- Review template CSV rows before saving and reconcile interrupted confirmations.
+- Positive holdings with an unknown purchase cost keep their quoted value. Profit stays
+  unknown until the cost is available. Save a positive cost before selling or combining buys.
+- Portfolio restores check the backup and destination. Restoring earlier provider settings
+  requires a separate choice because an old key may be present.
+- Scheduled purchases keep research rows separate. Reopening a new portfolio no longer
+  displays another portfolio’s cached positions.
 
 - Saved holdings remain visible through quote outages; missing figures stay unavailable.
 - Incomplete Review Packs show a known USD subtotal, withhold whole-portfolio comparisons,
@@ -27,7 +35,7 @@ in the repository. Proposed source changes are separate from the current stable 
 - Automatic source migration requires a stopped app and supported launcher ownership;
   unsupported older launchers are refused while preserving the original source/profile.
 
-These changes have no release tag or published installer yet.
+Installers for this candidate await native acceptance and publication.
 
 ## v5.16.1 — One public review loop
 

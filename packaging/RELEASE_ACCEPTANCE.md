@@ -93,3 +93,16 @@ existing signing environments. Missing or changed protection is a release blocke
 
 GitHub documents [environment approval rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
 and [immutable uploaded artifacts](https://github.com/actions/upload-artifact).
+
+## Automated Windows evidence
+
+Before the approval step, **Verify staged Windows installation and restore** downloads
+the staged artifact by ID on a disposable GitHub-hosted Windows x64 VM. It checks
+the manifest and installer hashes, then requires WebView2 and an unused destination.
+The silent install must open a window and a WebView2 process. A fictional portfolio
+must survive a same-version reinstall. Restoring an earlier backup must close the
+app, recover the original name after restart and leave a verified safety backup.
+
+Record this job's result and installer hash with the run. Keep cross-version upgrade,
+installer downgrade, interactive controls and assistive technology results separate.
+A failed job blocks publication. Start a fresh run after correcting the cause.

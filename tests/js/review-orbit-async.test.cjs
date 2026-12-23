@@ -15,7 +15,7 @@ function plan(value) {
         actual_weight_bps: 10000, drift_bps: null }], target_total_bps: value,
         remaining_bps: 10000 - value, complete: false, drift_available: false };
 }
-function harness({ backups = null, report = null, deferReports = false, comparison = null } = {}) {
+function harness({ backups = null, trust = null, report = null, deferReports = false, comparison = null } = {}) {
     let inputs = [];
     const elements = new Map();
     const listeners = {};
@@ -77,6 +77,7 @@ function harness({ backups = null, report = null, deferReports = false, comparis
             const request = deferred(); reads.push(request); return request.promise;
         }
         if (url === "/api/review/backups") return Promise.resolve(backups);
+        if (url === "/api/review/trust") return Promise.resolve(trust);
         if (url.startsWith("/api/review/report?")) {
             if (!deferReports) return Promise.resolve(report);
             const request = deferred(); reportReads.push({ ...request, url }); return request.promise;
@@ -234,6 +235,17 @@ for (const [receipt, expected, absent] of [
         ["failed before replacing"]],
     [{ status: "restored" }, ["Restored fixture successfully"],
         ["could not be launched", "settings could not"]],
+    [{ status: "restored", installer_status: "held", environment_status: "failed" },
+        ["Saved settings could not be restored", "Installer paused", "both boxes unchecked"],
+        ["previous installer was launched", "settings were restored"]],
+    [{ status: "restored", installer_status: "failed", environment_status: "restored" },
+        ["Saved settings were restored", "previous installer could not be launched"],
+        ["settings could not", "failed before replacing"]],
+    [{ status: "restored", installer_status: "installing", environment_status: "preserved" },
+        ["Current settings were kept", "previous installer was launched"],
+        ["settings were restored", "settings could not"]],
+    [{ status: "interrupted" }, ["Restore interrupted", "will not repeat"],
+        ["failed before replacing", "Restored fixture successfully"]],
     [{ status: "failed" }, ["failed before replacing the live database"],
         ["Restored fixture successfully"]],
 ]) {
@@ -371,3 +383,18 @@ for (const excluded of [undefined, 0, 2]) {
         } else assert.doesNotMatch(markup, /realized records excluded/);
     });
 }
+
+test("Trust, Review Pack and plan explain unknown costs and a safe correction", async () => {
+    const costs = { missing_cost_tickers: ["OWN"], unknown_cost_trade_count: 1 };
+    const report = periodReport(null);
+    Object.assign(report.data_quality, costs);
+    const h = harness({ report, trust: { ...costs, principle: "Verified costs", areas: [] } });
+    h.orbit.activateTab("trust"); await flush();
+    h.orbit.activateTab("report"); await flush();
+    h.orbit.activateTab("plan"); h.reads[0].resolve({ ...plan(10000), ...costs }); await flush();
+    for (const text of [h.get("review-trust-principle").textContent,
+        h.get("review-report-summary").innerHTML, h.get("review-course-summary").innerHTML]) {
+        assert.match(text, /Profit unknown for OWN.*positive average cost in Manage/);
+        assert.match(text, /1 past sale without a recorded cost \(all time\)/);
+    }
+});

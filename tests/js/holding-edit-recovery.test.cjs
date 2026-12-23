@@ -297,3 +297,166 @@ for (const readable of [false, true]) test(`edit readback (${readable ? 'saved' 
     managerGet.resolve({ holdings: [{ id: 7, shares: 10, avg_cost: 100 }] }); await loadingRequest;
     assert.equal(loading.has('is-loading'), false); assert.equal(h.cost.value, '120');
 });
+
+test('every guarded manager edit and removal uses the reviewed ownership mode', async () => {
+    for (const research of [true, false]) {
+        const h = harness();
+        h.shares.dataset.watchlist = String(research);
+        h.cost.value = '105';
+        await h.save();
+        assert.equal(h.puts[0].expected_is_watchlist, research);
+        installRemoval(h);
+        await h.context.removeHolding(7, 'TEST', research);
+        assert.equal(h.puts[1].expected_is_watchlist, research);
+    }
+});
+
+test('ownership conflicts refresh the destructive action while retaining an unsaved draft', async () => {
+    const h = harness({
+        response: async () => ({ ok: false, status: 409, json: async () => ({ detail: { code: 'holding_changed' } }) }),
+        readback: async url => url.endsWith('/holdings')
+            ? { holdings: [{ id: 7, ticker: 'TEST', shares: 10, avg_cost: 100, is_watchlist: false }] }
+            : { trades: [] },
+    });
+    h.shares.dataset.watchlist = 'true';
+    h.shares.id = 'shares-7'; h.cost.id = 'cost-7'; h.card.id = 'manage-row-7';
+    h.cost.value = '122';
+    const current = { 'manage-row-7': h.card, 'cost-7': h.cost, 'shares-7': h.shares };
+    h.context.document.getElementById = id => current[id];
+    h.context.renderManageHoldingCard = row => row.is_watchlist ? 'Discard' : 'Remove';
+    h.context.bindManageHoldingInputs = () => {};
+    h.context.updateManageStatsPill = () => {};
+    h.context.manageAutoSaveTimers = new Map();
+    h.context.clearTimeout = clearTimeout;
+    Object.defineProperty(h.card, 'outerHTML', { set(action) {
+        current['manage-row-7'] = { action };
+        current['cost-7'] = { value: '100', defaultValue: '100' };
+        current['shares-7'] = { value: '10', defaultValue: '10', dataset: { watchlist: 'false' } };
+    } });
+    installRemoval(h);
+    await h.context.removeHolding(7, 'TEST', true);
+    assert.equal(h.puts.length, 1);
+    assert.equal(h.puts[0].expected_is_watchlist, true);
+    assert.equal(current['manage-row-7'].action, 'Remove');
+    assert.equal(current['cost-7'].value, '122');
+    assert.equal(current['cost-7'].defaultValue, '100');
+    assert.equal(h.statuses.at(-1), 'draft');
+});
+
+function seedHarness() {
+    const h = harness();
+    h.shares.value = h.shares.defaultValue = '0';
+    h.cost.value = h.cost.defaultValue = '';
+    Object.assign(h.context.manageHoldingsCache[0], { shares: 0, avg_cost: 0, is_watchlist: false });
+    return h;
+}
+
+test('a zero-share starter can be initialized in one edit without a sale', async () => {
+    const h = seedHarness();
+    h.shares.value = '5';
+    h.cost.value = '0.004';
+    await h.save({ viaBlur: true });
+    assert.deepEqual(h.puts, [{ expected_shares: 0, expected_avg_cost: 0, expected_is_watchlist: false,
+        shares: 5, avg_cost: 0.004 }]);
+    assert.equal(h.prompts.length, 0);
+    assert.equal(h.shares.defaultValue, '5');
+});
+
+test('a zero-share starter requires removal confirmation without sale inputs or sale facts', async () => {
+    const h = seedHarness();
+    installRemoval(h);
+    const buttons = {};
+    const overlay = {
+        remove() {}, addEventListener() {},
+        querySelector: selector => selector.startsWith('#') ? null : {
+            addEventListener: (_, callback) => { buttons[selector] = callback; },
+        },
+    };
+    Object.assign(h.context.document, { createElement: () => overlay, body: { appendChild() {} } });
+    Object.assign(h.context, { escapeHtml: String, setTimeout() {}, FolioModalSurface: { open() {} } });
+    vm.runInContext(extract('promptSaleDetails'), h.context);
+    const removal = h.context.removeHolding(7, 'TEST');
+    assert.equal(h.puts.length, 0);
+    assert.match(overlay.innerHTML, /No sale will be recorded/);
+    assert.doesNotMatch(overlay.innerHTML, /sale-price-input|sale-date-input|Record sale|research/i);
+    buttons['.sale-dialog-confirm']();
+    await removal;
+    assert.deepEqual(h.puts, [{ expected_shares: 0, expected_avg_cost: 0, expected_is_watchlist: false }]);
+});
+
+test('unknown cost requires a separate positive correction before a sale or share change', async () => {
+    const h = harness();
+    installRemoval(h);
+    h.cost.value = h.cost.defaultValue = '';
+    h.cost.focus = () => {};
+    h.context.manageHoldingsCache[0].avg_cost = 0;
+    await h.context.removeHolding(7, 'TEST');
+    h.shares.value = '9';
+    await h.save({ viaBlur: true });
+    assert.equal(h.prompts.length, 0); assert.equal(h.puts.length, 0);
+    assert.equal(h.shares.value, '10'); assert.match(h.messages.at(-1).text, /positive average cost/);
+    h.cost.value = '0.004'; await h.save({ viaBlur: true });
+    assert.equal(h.puts[0].avg_cost, 0.004); assert.equal(h.puts[0].expected_avg_cost, 0);
+    h.shares.value = '9'; await h.save({ viaBlur: true });
+    assert.equal(h.prompts.length, 1); assert.equal(h.puts[1].expected_avg_cost, 0.004);
+});
+
+test('Manage replaces a failed first skeleton with retry and keeps existing drafts on later errors', async () => {
+    for (const existing of [true, false]) {
+        let attempt = 0;
+        const h = harness({ readback: async () => {
+            if (!attempt++) throw new Error('offline');
+            return { holdings: existing ? [{ id: 7, shares: 10, avg_cost: 100 }] : [] };
+        } });
+        h.cost.value = '123'; h.card.id = 'manage-row-7'; h.card.contains = () => false;
+        const list = { innerHTML: existing ? 'draft' : '', querySelector: () => existing ? h.card : null,
+            querySelectorAll: () => existing ? [h.card] : [], appendChild(node) { this.kept = node; } };
+        const nodes = { 'manage-holdings-list': list, 'manage-holdings-empty': { hidden: true },
+            'manage-holdings-error': { hidden: true }, 'manage-holdings-error-message': {},
+            'manage-holdings-retry': {}, 'manage-holdings-search': { focus() { this.focused = true; } } };
+        const get = h.context.document.getElementById;
+        h.context.document.getElementById = id => nodes[id] || get(id);
+        h.context.updateManageStatsPill = () => {}; h.context.filterManageHoldings = () => {};
+        vm.runInContext(['loadManageHoldings', 'renderManageHoldingsData', 'renderManageHoldingsLoading'].map(extract).join('\n'), h.context);
+        await h.context.loadManageHoldings({ preserveExisting: true });
+        assert.equal(list.innerHTML, existing ? 'draft' : '');
+        assert.equal(nodes['manage-holdings-empty'].hidden, true);
+        assert.equal(nodes['manage-holdings-error'].hidden, false);
+        assert.match(nodes['manage-holdings-error-message'].textContent, /Could not/);
+        h.context.document.activeElement = nodes['manage-holdings-retry'];
+        await h.context.loadManageHoldings({ preserveExisting: true });
+        assert.equal(nodes['manage-holdings-error'].hidden, true);
+        assert.equal(nodes['manage-holdings-empty'].hidden, existing);
+        assert.equal(nodes['manage-holdings-search'].focused, true);
+        if (existing) { assert.equal(list.kept, h.card); assert.equal(h.cost.value, '123'); }
+    }
+});
+
+test('closing Manage retires late reads without showing an error or mutating drafts', async () => {
+    for (const failed of [true, false]) {
+        const read = deferred();
+        const h = harness({ readback: () => read.promise });
+        const popover = { classList: { contains: () => true, add() {}, remove() {} }, setAttribute() {} };
+        const list = { querySelector: () => h.card };
+        const error = { hidden: true };
+        const nodes = { portfolioModal: popover, 'manage-holdings-list': list, 'manage-holdings-error': error };
+        const get = h.context.document.getElementById;
+        h.context.document.getElementById = id => nodes[id] || get(id);
+        h.context.document.body = { classList: { remove() {} } };
+        h.context.setPortfolioManagerTriggerState = () => {};
+        h.context._portfolioManagerModal = null;
+        let rendered = 0;
+        h.context.renderManageHoldingsData = () => { rendered++; };
+        h.cost.value = '123';
+        vm.runInContext(['loadManageHoldings', 'closePortfolioManager'].map(extract).join('\n'), h.context);
+        const pending = h.context.loadManageHoldings({ preserveExisting: true });
+        h.context.closePortfolioManager();
+        if (failed) read.reject(new Error('offline'));
+        else read.resolve({ holdings: [] });
+        await pending;
+        assert.equal(rendered, 0);
+        assert.equal(error.hidden, true);
+        assert.equal(h.cost.value, '123');
+        assert.equal(h.puts.length, 0);
+    }
+});

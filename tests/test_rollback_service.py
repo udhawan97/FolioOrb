@@ -4,8 +4,11 @@
 Uses real on-disk SQLite so the backup/restore paths run end to end. The
 installer launch is stubbed so nothing is actually executed.
 """
+import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -110,6 +113,166 @@ def test_rollback_can_restore_pre_update_snapshot(rollback_env):
     # ...and the current ("NEW") data is preserved in the pre-rollback safety copy.
     safety = list((rollback_env["tmp"] / "backups").glob("pre-rollback-*.db"))
     assert _holdings(safety[0]) == ["NEW"]
+
+
+def _saved_settings(profile, current="rotated", saved="previous"):
+    target = profile["tmp"] / ".env"
+    target.write_text(f"ANTHROPIC_API_KEY={saved}\n", encoding="utf-8")
+    target.chmod(0o600)
+    point = dict(app_settings.load_settings()["rollback_point"])
+    snapshot = backup_service.snapshot_env(Path(point["db_backup"] + ".env"))
+    point["env_backup"] = str(snapshot)
+    app_settings.save_settings({"rollback_point": point})
+    if current is None:
+        target.unlink()
+    else:
+        target.write_text(f"ANTHROPIC_API_KEY={current}\n", encoding="utf-8")
+    return target, snapshot
+
+
+@pytest.mark.parametrize("current", ["rotated", "", "previous", None])
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_restore_settings_requires_independent_consent(rollback_env, current, opt_in):
+    target, snapshot = _saved_settings(rollback_env, current)
+    before = target.read_bytes() if target.exists() else None
+    choice = {"restore_settings": True} if opt_in else {}
+    queued = rollback_service.rollback(restore_data=True, **choice)
+    assert queued["status"] == "rollback_pending"
+    settings = app_settings.load_settings()
+    pending = dict(settings["pending_db_restore"])
+    assert "name" not in pending  # a v5.16.1 launcher must ignore the request
+    assert pending["restore_settings"] is opt_in
+    assert ("environment" in pending) is opt_in
+    assert ("environment_sha256" in pending) is opt_in
+    assert "ANTHROPIC_API_KEY" not in str(settings)
+    receipt = backup_service.apply_pending_restore()
+    assert receipt["status"] == "restored"
+    assert receipt["environment_status"] == ("restored" if opt_in else "preserved")
+    assert receipt["installer_status"] == "installing"
+    assert rollback_env["launched"] == [rollback_env["archived"]]
+    assert _holdings(rollback_env["live"]) == ["OLD"]
+    after = target.read_bytes() if target.exists() else None
+    assert after == (snapshot.read_bytes() if opt_in else before)
+    if opt_in and os.name != "nt":
+        assert target.stat().st_mode & 0o777 == 0o600
+    if opt_in and before is not None:
+        safety = backup_service.resolve_backup_name(receipt["safety_backup"])
+        assert Path(f"{safety}.env").read_bytes() == before
+    assert backup_service.apply_pending_restore() is None
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "swapped", "unreadable", "false_result", "redirect", "drop_custom_url", "variable",
+])
+def test_settings_failure_holds_installer_after_database_swap(rollback_env, monkeypatch, fault):
+    current, saved = _saved_settings(rollback_env)
+    if fault == "redirect":
+        saved.write_text("DATABASE_URL=sqlite:///other.db\n", encoding="utf-8")
+    elif fault == "variable":
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///portfolio.db")
+        saved.write_text("DATABASE_URL=${DATABASE_URL}\n", encoding="utf-8")
+    elif fault == "drop_custom_url":
+        current.write_text("DATABASE_URL=sqlite:///portfolio.db\n", encoding="utf-8")
+    before = current.read_bytes()
+    state = rollback_service.rollback(restore_data=True, restore_settings=True)
+    assert state["status"] == "rollback_pending"
+    if fault == "missing":
+        saved.unlink()
+    elif fault == "swapped":
+        saved.write_text("ANTHROPIC_API_KEY=replaced\n", encoding="utf-8")
+    elif fault == "unreadable":
+        original = backup_service.env_file.copy_env_file
+
+        def deny_saved(source, destination):
+            if source == saved:
+                raise PermissionError("fixture")
+            return original(source, destination)
+
+        monkeypatch.setattr(backup_service.env_file, "copy_env_file", deny_saved)
+    elif fault == "false_result":
+        monkeypatch.setattr(backup_service, "restore_env", lambda *args, **kwargs: False)
+    receipt = backup_service.apply_pending_restore()
+    assert receipt["status"] == "restored"
+    assert receipt["environment_status"] == "failed"
+    assert receipt["installer_status"] == "held"
+    assert current.read_bytes() == before
+    assert _holdings(rollback_env["live"]) == ["OLD"]
+    assert _holdings(backup_service.resolve_backup_name(receipt["safety_backup"])) == ["NEW"]
+    assert rollback_env["launched"] == []
+    assert app_settings.load_settings()["last_db_restore"] == receipt
+    assert backup_service.apply_pending_restore() is None
+    assert update_service.note_launch()["restore_notice"] == "held"
+    assert update_service.note_launch()["restore_notice"] is None
+
+
+@pytest.mark.parametrize("fault", ["missing", "external", "symlink", "changed"])
+def test_settings_consent_rejects_bad_snapshot_before_queue(rollback_env, fault):
+    current, saved = _saved_settings(rollback_env)
+    point = dict(app_settings.load_settings()["rollback_point"])
+    if fault == "missing":
+        saved.unlink()
+    elif fault == "external":
+        point["env_backup"] = str(current)
+    elif fault == "symlink":
+        saved.unlink()
+        try:
+            saved.symlink_to(current)
+        except OSError:
+            pytest.skip("Creating symlinks unavailable")
+    else:
+        point["env_sha256"] = update_downloader.compute_sha256(saved)
+        saved.write_text("ANTHROPIC_API_KEY=changed\n", encoding="utf-8")
+    app_settings.save_settings({"rollback_point": point})
+    assert rollback_service.rollback(restore_data=True, restore_settings=True)["status"] == "error"
+    assert app_settings.load_settings()["pending_db_restore"] is None
+    assert rollback_env["launched"] == []
+    assert _holdings(rollback_env["live"]) == ["NEW"]
+    assert current.read_text(encoding="utf-8") == "ANTHROPIC_API_KEY=rotated\n"
+
+
+def test_concurrent_manual_and_rollback_requests_do_not_replace_consent(rollback_env):
+    current, _ = _saved_settings(rollback_env)
+    original = current.read_bytes()
+    manual = backup_service.backups_dir() / "manual.db"
+    _seed_db(manual, ["MANUAL"])
+    start = Barrier(2, timeout=10)
+
+    def request(kind):
+        start.wait()
+        if kind == "rollback":
+            result = rollback_service.rollback(restore_data=True, restore_settings=True)
+            return result["status"] == "rollback_pending"
+        try:
+            backup_service.queue_restore(manual.name)
+            return True
+        except app_settings.RestoreConflictError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        accepted = list(pool.map(request, ["manual", "rollback"]))
+    assert accepted.count(True) == 1
+    selected = dict(app_settings.load_settings()["pending_db_restore"])
+    assert selected["kind"] == ("manual" if accepted[0] else "rollback")
+    receipt = backup_service.apply_pending_restore()
+    assert receipt["status"] == "restored"
+    assert _holdings(rollback_env["live"]) == (["MANUAL"] if accepted[0] else ["OLD"])
+    assert (current.read_bytes() == original) is accepted[0]
+    assert bool(rollback_env["launched"]) is accepted[1]
+
+
+def test_queued_rollback_refuses_a_different_destination(rollback_env, monkeypatch):
+    current, _ = _saved_settings(rollback_env)
+    original = current.read_bytes()
+    state = rollback_service.rollback(restore_data=True, restore_settings=True)
+    assert state["status"] == "rollback_pending"
+    different = rollback_env["tmp"] / "other.db"
+    _seed_db(different, ["OTHER"])
+    monkeypatch.setattr(backup_service, "live_db_path", lambda: different)
+    assert backup_service.apply_pending_restore()["status"] == "failed"
+    assert _holdings(rollback_env["live"]) == ["NEW"]
+    assert _holdings(different) == ["OTHER"]
+    assert current.read_bytes() == original
+    assert rollback_env["launched"] == []
 
 
 def test_rollback_aborts_if_safety_backup_fails(rollback_env, monkeypatch):

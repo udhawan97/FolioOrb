@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import localcontext
 import logging
 import math
 from typing import Callable
@@ -22,7 +23,8 @@ from app.services import (
     portfolio_valuation,
     write_serialization,
 )
-from app.services.stock_service import get_stock_data
+from app.services.cost_basis import SALE_PRECISION, has_average_cost, sale_cents, sale_decimal
+from app.services.stock_service import get_sale_quote
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,16 @@ class RealizedSaleNotFound(LookupError):
 FinancialArithmeticError = portfolio_valuation.FinancialArithmeticError
 
 
+def _sale_gain(shares: float, price: float, basis: float) -> float:
+    """Use full unit precision and round the completed gain once."""
+    portfolio_valuation.require_finite_amounts(shares * price, shares * basis)
+    with localcontext(prec=SALE_PRECISION):
+        difference = sale_decimal(price) - sale_decimal(basis)
+        gain = float(sale_cents(difference * sale_decimal(shares)))
+    portfolio_valuation.require_finite_amounts(gain)
+    return gain
+
+
 class SalePriceUnavailable(ValueError):
     """A reduction cannot be priced as a trustworthy USD sale."""
 
@@ -72,7 +84,7 @@ class RealizedSaleLedger:
     ):
         self.db = db
         self.portfolio_id = portfolio_id
-        self.quote_loader = quote_loader or get_stock_data
+        self.quote_loader = quote_loader or get_sale_quote
         self.valuation_quote_loader = valuation_quote_loader
 
     @staticmethod
@@ -111,6 +123,8 @@ class RealizedSaleLedger:
             return None
 
         basis = float(holding.avg_cost or 0.0)
+        if not has_average_cost(basis):
+            raise FinancialArithmeticError("Save a positive average cost before recording a sale.")
         if sale_price is not None:
             try:
                 price = float(sale_price)
@@ -123,7 +137,10 @@ class RealizedSaleLedger:
         else:
             try:
                 quote = self.quote_loader(str(holding.ticker)) or {}
-                live = float(quote.get("current_price") or 0.0)
+                raw = quote.get("current_price")
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    raise ValueError("Expected a numeric sale quote")
+                live = float(raw)
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 logger.warning(
                     "Sale quote unavailable; ticker=%s exception_type=%s",
@@ -147,40 +164,19 @@ class RealizedSaleLedger:
             sale_currency = financial_currency.REPORTING_CURRENCY
             sale_price_source = SALE_SOURCE_MARKET_QUOTE
 
-        stored_price = round(price, 2)
-        stored_basis = round(basis, 2)
-        gain = (stored_price - stored_basis) * sold
-        if not all(math.isfinite(value) for value in (
-            sold * stored_price, sold * stored_basis, gain,
-        )):
-            raise FinancialArithmeticError(
-                "Sale amounts must produce finite proceeds, basis and gain"
-            )
         trade = RealizedTrade(
             portfolio_id=holding.portfolio_id,
             ticker=holding.ticker,
             shares_sold=sold,
-            sale_price=stored_price,
-            avg_cost=stored_basis,
-            realized_gain=round(gain, 2),
+            sale_price=price,
+            avg_cost=basis,
+            realized_gain=_sale_gain(sold, price, basis),
             sale_currency=sale_currency,
             sale_price_source=sale_price_source,
         )
         if sale_date:
             trade.created_at = self._noon(sale_date)
-        performance = portfolio_valuation.load_performance(
-            self.db, self.portfolio_id, trade_limit=0
-        )
-        previous = performance.realized_by_ticker.get(str(holding.ticker), {})
-        portfolio_valuation.require_finite_amounts(
-            performance.realized_gain + gain,
-            sum(item["cost_basis"] for item in performance.realized_by_ticker.values())
-            + sold * stored_basis,
-            previous.get("shares_sold", 0.0) + sold,
-            previous.get("sale_proceeds", 0.0) + sold * stored_price,
-            previous.get("cost_basis", 0.0) + sold * stored_basis,
-            previous.get("realized_gain", 0.0) + gain,
-        )
+        portfolio_valuation.validate_pending_sale(self.db, trade)
         self.db.add(trade)
         return trade
 
@@ -265,37 +261,32 @@ class RealizedSaleLedger:
         self.db.commit()
 
     def correct(self, trade_id: int, changes: SaleCorrection) -> RealizedTrade:
-        """Correct one owned sale and re-derive gain plus today's snapshot."""
+        """Recompute gain only for changed financial inputs, then refresh today's snapshot."""
         expected_holdings, quotes = self._prefetch_valuation()
         write_serialization.begin_financial_write(self.db)
         try:
             trade = self._owned_trade(trade_id)
+            original = (trade.shares_sold, trade.sale_price, trade.avg_cost)
             if changes.shares_sold is not None:
                 trade.shares_sold = changes.shares_sold
             if changes.sale_price is not None:
-                trade.sale_price = round(changes.sale_price, 2)
+                trade.sale_price = changes.sale_price
                 # The existing field is explicitly dollar-labelled at the API/UI
                 # boundary, so this correction creates new, user-supplied USD
                 # provenance rather than guessing the meaning of a legacy value.
                 trade.sale_currency = financial_currency.REPORTING_CURRENCY
                 trade.sale_price_source = SALE_SOURCE_MANUAL_ENTRY
             if changes.avg_cost is not None:
-                trade.avg_cost = round(changes.avg_cost, 2)
+                trade.avg_cost = changes.avg_cost
+            if not has_average_cost(trade.avg_cost):
+                raise FinancialArithmeticError(
+                    "Enter a positive average cost to correct this sale."
+                )
             if changes.sale_date is not None:
                 trade.created_at = self._noon(changes.sale_date)
-            trade.realized_gain = round(
-                (float(trade.sale_price) - float(trade.avg_cost))
-                * float(trade.shares_sold),
-                2,
-            )
-            if not all(math.isfinite(value) for value in (
-                trade.shares_sold * trade.sale_price,
-                trade.shares_sold * trade.avg_cost,
-                trade.realized_gain,
-            )):
-                raise FinancialArithmeticError(
-                    "Sale amounts must produce finite proceeds, basis and gain"
-                )
+            corrected = (trade.shares_sold, trade.sale_price, trade.avg_cost)
+            if corrected != original:
+                trade.realized_gain = _sale_gain(*corrected)
             self._commit_with_today_snapshot(expected_holdings, quotes)
             return trade
         except Exception:

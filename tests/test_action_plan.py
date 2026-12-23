@@ -530,6 +530,12 @@ class TestActionPlanCache:
         assert len(call_count) == 1, "second call must reuse cache, not call Claude again"
         assert result2.get("from_cache") is True
 
+        _patch_partial_compute_portfolio(monkeypatch)
+        partial = ai_router.get_action_plan(db=db)
+        assert partial["source"] == "partial-data"
+        assert not partial.get("from_cache")
+        assert len(call_count) == 1
+
     def test_force_refresh_bypasses_cache(self, monkeypatch):
         db = _make_db()
         _patch_scan(monkeypatch)

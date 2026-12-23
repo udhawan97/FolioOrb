@@ -311,18 +311,50 @@ def test_removal_and_today_snapshot_commit_as_one_consistent_unit():
     assert snapshot.realized_gain == 0.0
 
 
-def test_new_sale_gain_reconciles_to_the_rounded_stored_values():
+@pytest.mark.parametrize("price,cost,expected", [
+    (100.006, 100.004, 0.00),
+    (1.005, 1.0, 0.01),
+    (1.0, 1.005, -0.01),
+    (0.015, 1e-31, 0.01),
+    (1e-31, 0.015, -0.01),
+])
+def test_new_sale_keeps_unit_facts_and_rounds_only_the_gain(price, cost, expected):
     db = make_db()
     holding = add_holding(db)
-    holding.avg_cost = 100.004
+    holding.avg_cost = cost
 
-    trade = RealizedSaleLedger(db, 1).stage_reduction(
-        holding, 9, sale_price=100.006
-    )
+    trade = RealizedSaleLedger(db, 1).stage_reduction(holding, 9, sale_price=price)
 
-    assert trade.sale_price == 100.01
-    assert trade.avg_cost == 100.0
+    assert trade.sale_price == price
+    assert trade.avg_cost == cost
+    assert trade.realized_gain == expected
+
+
+def test_default_sale_loader_keeps_provider_precision(fake_market_data):
+    fake_market_data(info={"AAPL": {"currentPrice": 100.005, "currency": "USD"}})
+    db = make_db()
+    trade = RealizedSaleLedger(db, 1).stage_reduction(add_holding(db), 9)
+    assert trade.sale_price == 100.005
     assert trade.realized_gain == 0.01
+    assert trade.sale_price_source == "market_quote"
+
+
+def test_precise_sale_and_old_gain_survive_reopening_the_database(session_factory):
+    with session_factory() as db:
+        holding = add_holding(db)
+        holding.avg_cost = 0.0099
+        db.add(RealizedTrade(
+            portfolio_id=1, ticker="OLD", shares_sold=0.5, sale_price=10.01,
+            avg_cost=10, realized_gain=0, sale_currency="USD", sale_price_source="manual_entry",
+        ))
+        db.commit()
+        RealizedSaleLedger(db, 1).stage_reduction(holding, 9, sale_price=0.015)
+        holding.shares = 9
+        db.commit()
+    with session_factory() as reopened:
+        old, sale = reopened.query(RealizedTrade).order_by(RealizedTrade.id).all()
+        assert old.realized_gain == 0
+        assert (sale.sale_price, sale.avg_cost, sale.realized_gain) == (0.015, 0.0099, 0.01)
 
 
 def test_cross_portfolio_trade_is_not_found_and_untouched():

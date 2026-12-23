@@ -157,10 +157,16 @@ owned (positive shares), and not watchlisted. A complete target course must incl
 eligible row and total exactly 10,000 bps; duplicate, stale, foreign, or ineligible IDs are
 rejected. A Portfolio with no eligible holdings is incomplete.
 
-Changing shares or prices recomputes actual allocation and drift without erasing the target.
-Adding or removing an eligible holding makes the course incomplete until you save a new full
-set. If any required quote is missing, non-positive, non-finite, or not USD, FolioOrb names
-the gap and withholds all drift values instead of mixing known and unknown positions.
+Changing shares or prices on an eligible holding recomputes actual allocation and drift.
+After adding or removing a holding, check that every eligible row has a target and the total
+is 100%. FolioOrb shows drift only when the plan and valuation are complete and the portfolio
+has a positive value. It names any missing or foreign-priced holdings.
+
+**Source candidate (v5.17.0).** When a holding returns from Research mode to owned shares,
+it keeps its saved target, including an explicit 0%. If that target would push the plan above
+100%, FolioOrb clears only the returning holding's target. The other weights stay unchanged.
+Fill in the blank row and save the plan. If the other targets already total 100%, you can
+enter 0% or adjust the other weights to make room.
 
 Choose **Save plan CSV** to snapshot the saved target basis points, current weights,
 descriptive drift, known USD value, valuation quality, and missing or foreign-priced tickers.
@@ -193,10 +199,25 @@ projection for inputs that are no longer on screen.
 
 ### Annual realized recap CSV
 
-Choose a calendar year to export one row per stored sale. Each row uses its stored sale date,
-ticker, shares, proceeds, and average-cost basis—not the holding's current state. Displayed
-gain/loss is displayed proceeds minus displayed basis, and the total sums those rounded row
-values. Formula-like ticker text is neutralized for spreadsheet safety.
+Choose a calendar year to export one row per sale with verified USD pricing. Each row uses
+the sale's recorded date, ticker, shares, price and average cost. Later changes to the
+holding do not affect those records. Formula-like ticker text is neutralized for spreadsheet
+safety.
+
+**Source candidate (v5.17.0).** New and corrected sales retain fractional cents in the
+sale price and average cost per share. FolioOrb subtracts the average cost from the sale
+price and multiplies the difference by the shares sold. It rounds proceeds, cost basis and
+gain independently to cents for each sale, with half-cent ties rounded away from zero
+(half up).
+
+The recap and CSV sum the recorded gains. Subtracting the displayed basis from the displayed
+proceeds can give a different result. For example, selling one share at $1.005 with a cost of
+$1.004 gives $1.01 in proceeds, $1.00 in basis and a recorded gain of $0.00. A missing or
+zero average cost leaves the basis and gain unknown for that sale and the year.
+
+Upgrading preserves earlier trades. FolioOrb recalculates a recorded gain only when a
+correction changes the shares sold, sale price or average cost. Empty corrections,
+date-only changes and resubmitting the same values leave the recorded gain intact.
 
 This is a calendar-year bookkeeping recap, not a tax filing. It does not model tax lots,
 fees, holding periods, wash sales, or tax classification.

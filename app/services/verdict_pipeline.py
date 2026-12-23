@@ -29,6 +29,7 @@ for quips, cache traffic, scan history or a Claude call to get them.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -39,6 +40,7 @@ from app.services import holdings_repository, narrative_cache
 from app.services.ai_service import MODEL, fallback_quip, generate_verdict_ai_bundles
 from app.services.analyst_recommendation import get_analyst_recommendation
 from app.services.event_calendar import build_event_context
+from app.services.financial_currency import is_reporting_currency, quote_currency
 from app.services.investment_signal import build_investment_signal, signal_to_dict
 from app.services.market_regime import get_market_regime
 from app.services.peer_relative import compute_peer_relative
@@ -151,21 +153,19 @@ class ScanResult:  # pylint: disable=too-many-instance-attributes
 
 
 def _allocation_pcts(positions: dict, quotes: dict) -> dict[str, float]:
-    """Compute allocation_pct for every non-watchlist holding.
-
-    Prices go through `usable_price` so this agrees with the valuation seam on
-    what counts as priced — notably rejecting NaN, which the older
-    ``current_price or 0`` read let through and which then turned every weight
-    in the book into NaN.  An unpriced holding contributes nothing and lands at
-    0.0 rather than disappearing, so the exposure rows keep their ticker.
-    """
-    values = {
-        ticker: meta["shares"] * (usable_price(quotes.get(ticker, {})) or 0.0)
-        for ticker, meta in positions.items()
-        if not meta["is_watchlist"]
-    }
+    """Size the whole owned book only when every position has a usable USD quote."""
+    values = {}
+    for ticker, meta in positions.items():
+        shares = meta["shares"]
+        if meta["is_watchlist"] or shares <= 0:
+            continue
+        quote = quotes.get(ticker) or {}
+        price = None if quote.get("error") else usable_price(quote)
+        if price is None or not is_reporting_currency(quote_currency(quote.get("currency"))):
+            return {}
+        values[ticker] = shares * price
     total_value = sum(values.values())
-    if total_value <= 0:
+    if not math.isfinite(total_value) or total_value <= 0:
         return {}
     return {
         ticker: round(value / total_value * 100, 1)
@@ -178,10 +178,10 @@ def _exposure_rows(positions: dict, alloc_map: dict) -> list[dict]:
     return [
         {
             "ticker": ticker,
-            "allocation_pct": alloc_map.get(ticker, 0),
-            "is_watchlist": meta.get("is_watchlist", False),
+            "allocation_pct": alloc_map.get(ticker),
         }
         for ticker, meta in positions.items()
+        if not meta["is_watchlist"] and meta["shares"] > 0
     ]
 
 
@@ -312,6 +312,8 @@ def _collect(db: Session, portfolio_id: int) -> tuple[ScanResult, dict[str, dict
                 seed_peer_from_rec=True,
                 portfolio_id=portfolio_id,
             )
+            if not alloc_map:
+                signals[ticker]["allocation_available"] = False
         except Exception as exc:  # pylint: disable=broad-except
             logger.error(
                 "Signal build failed for %s; exception_type=%s",
@@ -349,12 +351,14 @@ def _verdict_summary_type(
 
 def _cache_key_for(sig_dict: dict) -> str:
     """Cache namespace for the verdict a signal dict currently states."""
-    return _verdict_summary_type(
+    key = _verdict_summary_type(
         sig_dict.get("action", "needs-data"),
         sig_dict.get("market_mood", "neutral"),
         sig_dict.get("hold_class", "auto"),
         timing_bucket(sig_dict.get("timing")),
     )
+    # A cached large-position warning must not survive loss of quote coverage.
+    return key + ":unsized" if sig_dict.get("allocation_available") is False else key
 
 
 def _brand_payload(*, ai_mode: bool = False) -> dict:
@@ -378,6 +382,8 @@ def _hydrate_cached_verdict(sig_dict: dict, decoded: dict) -> bool:
 
 
 def _portfolio_fallback_quip(dominant_action: str, concentration_band: str) -> str:
+    if concentration_band == "unavailable":
+        return "Portfolio concentration needs a usable USD price for every owned position."
     if concentration_band == "high":
         return (
             "Claude sees the book leaning concentrated; "
@@ -654,6 +660,9 @@ def _narrate(db: Session, result: ScanResult, quotes: dict, *, force_local: bool
     book_cached = cache.get_verdict(book_scope, result.state["summary_type"])
     book_stale = book_cached is None
     book_quip: str | None = None if book_stale else (book_cached.get("quip") or None)
+    if not result.allocation_pct:
+        book_stale = False
+        book_quip = None
 
     if force_local:
         for ticker in missing:
@@ -743,7 +752,8 @@ def scan_ticker(db: Session, ticker: str, portfolio_id: int = 1) -> dict:
 
     allocation_pct: float | None = None
     quote = get_stock_data(ticker)
-    if not quote.get("error"):
+    if (not quote.get("error") and usable_price(quote) is not None
+            and is_reporting_currency(quote_currency(quote.get("currency")))):
         quotes = {q["ticker"]: q for q in get_all_quotes(list(positions))}
         allocation_pct = _allocation_pcts(positions, quotes).get(ticker)
 

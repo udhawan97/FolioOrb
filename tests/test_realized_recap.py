@@ -117,7 +117,21 @@ def test_zero_cost_basis_return_pct_is_none():
     recap = build_realized_recap(trades, year=2026)
     assert recap["summary"]["return_pct"] is None
     assert recap["by_ticker"][0]["return_pct"] is None
-    assert recap["summary"]["realized_gain"] == 500.0
+    assert recap["summary"]["realized_gain"] is None
+    assert recap["summary"]["proceeds"] == 500.0
+    assert recap["summary"]["cost_basis"] is None
+    assert recap["by_ticker"][0]["realized_gain"] is None
+    assert recap["best"] is None and recap["worst"] is None
+
+
+@pytest.mark.parametrize("cost,percent", [(0.004, 250), (1e-31, 1e31), (1e-320, None)])
+def test_known_subcent_basis_does_not_become_missing_after_cent_rounding(cost, percent):
+    trade = _Trade("TINY", 1, 0.014, cost, 0.01, datetime(2026, 3, 1))
+    recap = build_realized_recap([trade])
+    for row in (recap["by_ticker"][0], recap["summary"]):
+        assert row["cost_basis"] == 0
+        assert row["realized_gain"] == 0.01
+        assert row["return_pct"] == percent
 
 
 # ── Router: scoping, year param, 404 ────────────────────────────────────────────

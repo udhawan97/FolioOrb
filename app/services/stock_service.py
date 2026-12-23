@@ -27,6 +27,7 @@ from typing import Optional
 
 from app.config import settings
 from app.services import market_data, market_hours
+from app.services.financial_currency import normalize_currency
 from app.services.security_type import classify_security
 # Re-exported: what a *symbol* is lives in `ticker`, what a *quote* means lives
 # here. Callers that already import these two from this module keep working.
@@ -229,6 +230,18 @@ def _normalized_dividend(info: dict, price) -> tuple[float | None, float | None]
     return (yld * px if px is not None else None), yld
 
 
+def _price_and_currency(info: dict) -> tuple[float, str | None]:
+    """Select the same provider fields for display and sale recording."""
+    price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("navPrice")
+    return price or 0.0, normalize_currency(info.get("currency"))
+
+
+def get_sale_quote(ticker: str) -> dict:
+    """Keep the cached provider price at full precision for a holding reduction."""
+    price, currency = _price_and_currency(get_ticker_info(normalize_ticker(ticker)))
+    return {"current_price": price, "currency": currency, "source_currency": currency}
+
+
 @ttl_cache(
     ttl=_quote_ttl,
     key=normalize_ticker,
@@ -249,13 +262,7 @@ def get_stock_data(ticker: str) -> dict:
     try:
         info = get_ticker_info(ticker)
 
-        # Yahoo uses different field names per security type; try several fallbacks.
-        current_price: float = (
-            info.get("currentPrice")
-            or info.get("regularMarketPrice")
-            or info.get("navPrice")   # ETFs / mutual funds
-            or 0.0
-        )
+        current_price, source_currency = _price_and_currency(info)
         prev_close: float = (
             info.get("previousClose") or info.get("regularMarketPreviousClose") or 0.0
         )
@@ -285,10 +292,6 @@ def get_stock_data(ticker: str) -> dict:
                 pass
 
         dividend_rate, dividend_yield = _normalized_dividend(info, current_price)
-        raw_currency = info.get("currency")
-        source_currency = (
-            str(raw_currency).strip() if raw_currency is not None else None
-        ) or None
         result = {
             "ticker": ticker.upper(),
             "name": info.get("longName") or info.get("shortName") or ticker,

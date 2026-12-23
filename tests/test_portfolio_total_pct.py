@@ -406,7 +406,7 @@ def test_non_watchlist_share_reduction_still_records_realized_trade(monkeypatch)
     add_holding(db, "REAL", shares=10, avg_cost=100)
     holding = db.query(Holding).filter(Holding.ticker == "REAL").first()
     monkeypatch.setattr(
-        portfolio_router, "get_stock_data", lambda _ticker: quote("REAL", 120)
+        portfolio_router, "get_sale_quote", lambda _ticker: quote("REAL", 120)
     )
 
     portfolio_router.update_holding(holding.id, HoldingUpdate(shares=4), db)
@@ -474,7 +474,7 @@ def test_reduction_uses_explicit_sale_price(monkeypatch):
     add_holding(db, "NVDA", shares=10, avg_cost=100)
     holding = db.query(Holding).filter(Holding.ticker == "NVDA").first()
     # Live price would be 200; the user says they actually sold at 120.
-    monkeypatch.setattr(portfolio_router, "get_stock_data", lambda _t: quote("NVDA", 200))
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", lambda _t: quote("NVDA", 200))
     portfolio_router.update_holding(
         holding.id, HoldingUpdate(shares=6, sale_price=120), db)
     trade = db.query(RealizedTrade).filter(RealizedTrade.ticker == "NVDA").first()
@@ -486,7 +486,7 @@ def test_reduction_falls_back_to_live_price_without_sale_price(monkeypatch):
     db = make_db()
     add_holding(db, "NVDA", shares=10, avg_cost=100)
     holding = db.query(Holding).filter(Holding.ticker == "NVDA").first()
-    monkeypatch.setattr(portfolio_router, "get_stock_data", lambda _t: quote("NVDA", 200))
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", lambda _t: quote("NVDA", 200))
     portfolio_router.update_holding(holding.id, HoldingUpdate(shares=6), db)
     trade = db.query(RealizedTrade).filter(RealizedTrade.ticker == "NVDA").first()
     assert trade.sale_price == 200.0            # unchanged legacy behavior
@@ -496,7 +496,7 @@ def test_reduction_stamps_explicit_sale_date(monkeypatch):
     db = make_db()
     add_holding(db, "NVDA", shares=10, avg_cost=100)
     holding = db.query(Holding).filter(Holding.ticker == "NVDA").first()
-    monkeypatch.setattr(portfolio_router, "get_stock_data", lambda _t: quote("NVDA", 200))
+    monkeypatch.setattr(portfolio_router, "get_sale_quote", lambda _t: quote("NVDA", 200))
     portfolio_router.update_holding(
         holding.id, HoldingUpdate(shares=6, sale_price=120, sale_date="2025-12-15"), db)
     trade = db.query(RealizedTrade).filter(RealizedTrade.ticker == "NVDA").first()

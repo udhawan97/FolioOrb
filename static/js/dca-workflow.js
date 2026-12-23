@@ -181,7 +181,7 @@
                 .map(row => Number(row.id));
             const needsCurrency = plan.currency_status === "needs_currency";
             const applied = plan.applied_count
-                ? `${formatMoney(plan.applied_amount)} → ${plan.applied_shares.toFixed(4)} sh @ ${formatMoney(plan.applied_avg_cost)}`
+                ? `${formatMoney(plan.applied_amount)} → ${plan.applied_shares.toFixed(4)} sh @ ${plan.applied_avg_cost > 0 ? formatMoney(plan.applied_avg_cost) : "unknown cost"}`
                 : "nothing applied yet";
             const status = needsCurrency
                 ? '<span class="dca-plan-flag">Needs currency verification</span>'

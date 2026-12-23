@@ -8,11 +8,13 @@ Software Updates settings.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, StrictBool
 
 from app import app_settings, paths
-from app.services import launch_health, rollback_service, update_installer, update_service
+from app.services import (
+    launch_health, restore_request, rollback_service, update_installer, update_service,
+)
 from app.version import __version__
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -33,7 +35,8 @@ class SkipVersionIn(BaseModel):
 class RollbackIn(BaseModel):
     # Default False = keep current data (compatible with the older binary via the
     # additive-only migration rule). True = also restore the pre-update snapshot.
-    restore_data: bool = False
+    restore_data: StrictBool = False
+    restore_settings: StrictBool = False
 
 
 @router.get("/version")
@@ -47,6 +50,7 @@ def get_version() -> dict:
         "just_updated": launch.get("just_updated", False),
         "previous_version": launch.get("previous_version"),
         "update_failed": launch.get("update_failed", False),
+        "restore_notice": launch.get("restore_notice"),
     }
 
 
@@ -62,23 +66,33 @@ def update_status() -> dict:
     return update_service.get_state()
 
 
+def _public_settings(settings: dict) -> dict:
+    """Keep profile paths and snapshot fingerprints out of the webview."""
+    point = settings.get("rollback_point")
+    return {
+        **settings,
+        "rollback_point": {"version": point.get("version")} if isinstance(point, dict) else None,
+        "pending_db_restore": restore_request.pending_summary(settings.get("pending_db_restore")),
+    }
+
+
 @router.get("/update/settings")
 def get_update_settings() -> dict:
     """Return update preferences plus the last-checked timestamp."""
-    return app_settings.load_settings()
+    return _public_settings(app_settings.load_settings())
 
 
 @router.put("/update/settings")
 def put_update_settings(payload: UpdateSettingsIn) -> dict:
     """Persist only the provided preference fields and echo the merged settings."""
     changes = payload.model_dump(exclude_none=True)
-    return app_settings.save_settings(changes)
+    return _public_settings(app_settings.save_settings(changes))
 
 
 @router.post("/update/skip")
 def skip_version(payload: SkipVersionIn) -> dict:
     """Record a version the user chose to skip so the pill stays hidden for it."""
-    return app_settings.save_settings({"skipped_version": payload.version})
+    return _public_settings(app_settings.save_settings({"skipped_version": payload.version}))
 
 
 @router.post("/update/download")
@@ -106,6 +120,7 @@ def rollback_status() -> dict:
     rollback = settings.get("rollback_point") or {}
     return {
         "can_rollback": rollback_service.can_rollback(),
+        "can_restore_settings": bool(rollback.get("env_backup")),
         "previous_version": rollback.get("version"),
         "offer_rollback": launch_health.should_offer_rollback(),
     }
@@ -114,4 +129,8 @@ def rollback_status() -> dict:
 @router.post("/rollback")
 def do_rollback(payload: RollbackIn) -> dict:
     """Restore the previous version; optionally also restore the pre-update data."""
-    return rollback_service.rollback(restore_data=payload.restore_data)
+    if payload.restore_settings and not payload.restore_data:
+        raise HTTPException(status_code=422, detail="Restore data before selecting saved settings.")
+    return rollback_service.rollback(
+        restore_data=payload.restore_data, restore_settings=payload.restore_settings
+    )

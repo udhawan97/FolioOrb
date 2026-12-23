@@ -54,6 +54,22 @@ def _tickers_key(tickers: list[str], suffix: str = "") -> str:
     return hashlib.md5(raw.encode(), usedforsecurity=False).hexdigest()
 
 
+def _missing_allocations(holdings: list[dict]) -> bool:
+    """An explicit null means the valuation could not size the entire book."""
+    return any(
+        not row.get("is_watchlist") and row.get("allocation_pct", 0) is None
+        for row in holdings
+    )
+
+
+def _weights_key(holdings: list[dict]) -> str:
+    """The same tickers may have different weights or lose USD coverage."""
+    return _tickers_key([
+        f"{row['ticker']}:{row.get('allocation_pct')}" for row in holdings
+        if not row.get("is_watchlist")
+    ])
+
+
 def _annualize_stats(daily_log_returns: np.ndarray) -> tuple[float, float]:
     """Annualised (return, volatility) as rounded percentages.
 
@@ -104,7 +120,7 @@ def compute_risk_metrics(
         if not h.get("is_watchlist") and float(h.get("current_value") or 0) > 0
     ]
     tickers = [h["ticker"] for h in active]
-    cache_key = f"risk:{_tickers_key(tickers)}"
+    cache_key = f"risk:{_weights_key(holdings)}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
@@ -113,7 +129,7 @@ def compute_risk_metrics(
     history = get_batched_history_closes(tickers + [BENCHMARK_TICKER], period="1y")
 
     points: list[dict] = []
-    weights: list[float] = []
+    complete = not _missing_allocations(holdings)
     port_rets: list[float] = []
 
     for h in active:
@@ -121,21 +137,19 @@ def compute_risk_metrics(
         closes = history.get(ticker, [])
         rets = _log_returns(closes)
         ann_ret, ann_vol = _annualize_stats(rets)
-        w = float(h.get("allocation_pct") or 0)
         action = (signals.get(ticker) or {}).get("action", "hold")
         points.append({
             "ticker": ticker,
             "annual_return_pct": ann_ret,
             "annual_vol_pct": ann_vol,
-            "allocation_pct": w,
+            "allocation_pct": h.get("allocation_pct") if complete else None,
             "action": action,
         })
         if rets.size:
-            weights.append(w)
             port_rets.append(float(np.mean(rets)) * TRADING_DAYS * 100)
 
     portfolio_point: dict[str, Any] | None = None
-    if active and total_value > 0:
+    if complete and active and total_value > 0:
         wsum = sum(float(h.get("allocation_pct") or 0) for h in active)
         if wsum > 0 and port_rets:
             weighted_ret = sum(
@@ -353,6 +367,8 @@ def compute_contribution(
     Day uses live day_change × shares; longer periods use price history.
     """
     period = period if period in ("day", "week", "month") else "day"
+    if _missing_allocations(holdings):
+        return {"has_data": False, "period": period, "holdings": []}
     active = [
         h for h in holdings
         if not h.get("is_watchlist") and float(h.get("shares") or 0) > 0
@@ -578,21 +594,16 @@ def compute_market_context(
         if market.get("available") is True
         and market.get("day_change_pct") is not None
     ]
-    cache_key = (
-        f"mktctx:{_tickers_key([h['ticker'] for h in holdings if not h.get('is_watchlist')])}"
-    )
+    if not available_world_markets or _missing_allocations(holdings):
+        return {
+            "has_data": False, "markets": available_world_markets,
+            "summary": None, "best_match": None,
+        }
+    cache_key = f"mktctx:{_weights_key(holdings)}"
     cached = _cache_get(cache_key)
     if cached is not None:
         quote_map = {m["ticker"]: m for m in available_world_markets}
         cached_tickers = {row["ticker"] for row in cached.get("markets", [])}
-        if not quote_map:
-            return {
-                **cached,
-                "has_data": False,
-                "markets": [],
-                "summary": None,
-                "best_match": None,
-            }
         # A previously dead row may recover before the correlation cache
         # expires. Recompute so that recovery appears independently instead of
         # staying suppressed by an older mixed result.
@@ -612,16 +623,6 @@ def compute_market_context(
                 "day_change_pct": live.get("day_change_pct", row.get("day_change_pct")),
             })
         return {**cached, "markets": markets}
-
-    if not available_world_markets:
-        # Do not cache a fully dead market context; the next request gets an
-        # immediate chance to observe provider recovery.
-        return {
-            "has_data": False,
-            "markets": [],
-            "summary": None,
-            "best_match": None,
-        }
 
     active = [
         h for h in holdings
@@ -873,8 +874,9 @@ def _portfolio_and_spy_daily_returns(holdings: list[dict]) -> tuple[np.ndarray, 
 
 def compute_portfolio_beta(holdings: list[dict]) -> dict[str, Any]:
     """Portfolio beta vs S&P 500 from aligned daily log-returns."""
-    tickers = [h["ticker"] for h in holdings if not h.get("is_watchlist")]
-    cache_key = f"beta:{_tickers_key(tickers)}"
+    if _missing_allocations(holdings):
+        return {"has_data": False, "beta": None, "label": None}
+    cache_key = f"beta:{_weights_key(holdings)}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
@@ -908,8 +910,9 @@ def compute_portfolio_beta(holdings: list[dict]) -> dict[str, Any]:
 
 def compute_rolling_volatility(holdings: list[dict], *, window: int = 30) -> dict[str, Any]:
     """Trailing annualized volatility series for the portfolio."""
-    tickers = [h["ticker"] for h in holdings if not h.get("is_watchlist")]
-    cache_key = f"rollvol:{_tickers_key(tickers)}:{window}"
+    if _missing_allocations(holdings):
+        return {"has_data": False, "series": [], "current_vol_pct": None}
+    cache_key = f"rollvol:{_weights_key(holdings)}:{window}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
@@ -949,6 +952,8 @@ def compute_rolling_volatility(holdings: list[dict], *, window: int = 30) -> dic
 
 def compute_sector_tilt(holdings: list[dict]) -> dict[str, Any]:
     """Sector overweight / underweight vs S&P 500 look-through benchmark."""
+    if _missing_allocations(holdings):
+        return {"has_data": False, "sectors": []}
     active = [
         h for h in holdings
         if not h.get("is_watchlist") and float(h.get("allocation_pct") or 0) > 0
@@ -1006,6 +1011,8 @@ def compute_conviction_gaps(
     signals: dict[str, dict],
 ) -> dict[str, Any]:
     """Positions where verdict tone conflicts with position size."""
+    if _missing_allocations(holdings):
+        return {"has_data": False, "gaps": []}
     gaps: list[dict] = []
     total_holdings = 0
     flagged_alloc = 0.0
@@ -1070,6 +1077,8 @@ def compute_confidence_spectrum(
     signals: dict[str, dict],
 ) -> dict[str, Any]:
     """Allocation-weighted confidence distribution across holdings."""
+    if _missing_allocations(holdings):
+        return {"has_data": False, "buckets": [], "holdings": []}
     buckets = {"low": 0.0, "mid": 0.0, "high": 0.0, "very_high": 0.0}
     details: list[dict] = []
     total = 0.0

@@ -74,6 +74,7 @@ class HoldingUpdate(BaseModel):
     avg_cost: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
     expected_shares: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
     expected_avg_cost: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
+    expected_is_watchlist: Optional[bool] = None
     notes: Optional[str] = Field(None, max_length=500)
     thesis_review_interval_days: Optional[int] = Field(None, ge=7, le=730)
     mark_thesis_reviewed: Optional[bool] = None
@@ -115,6 +116,7 @@ class HoldingRemoval(BaseModel):
 
     expected_shares: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
     expected_avg_cost: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
+    expected_is_watchlist: Optional[bool] = None
     sale_price: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
     sale_currency: Optional[Literal["USD"]] = None
     sale_price_source: Optional[Literal["manual_entry"]] = None
@@ -148,9 +150,8 @@ class HoldingRemoval(BaseModel):
 class RealizedTradeUpdate(BaseModel):
     """Corrections to an already-recorded sale. All fields are optional.
 
-    ``realized_gain`` is deliberately absent: it is derived from the other three
-    and is recomputed on every edit, so there is no way to store a gain that
-    disagrees with the numbers it is supposed to come from.
+    The ledger derives ``realized_gain`` when shares, sale price or average cost
+    changes. Date-only edits and unchanged inputs preserve the recorded amount.
     """
     shares_sold: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
     sale_price: Optional[float] = Field(None, gt=0, allow_inf_nan=False)

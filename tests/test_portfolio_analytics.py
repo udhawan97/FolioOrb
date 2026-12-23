@@ -336,3 +336,28 @@ def test_correlation_matrix_reports_no_data_on_zero_variance(mock_history):
     result = pa.compute_correlation_matrix(holdings)
 
     assert result["has_data"] is False
+
+
+@patch("app.services.portfolio_analytics.get_batched_history_closes")
+def test_missing_allocations_never_reuse_or_generate_weighted_metrics(history):
+    pa._cache.clear()
+    history.return_value = {"OWN": [10, 12, 11, 13, 15, 12, 14]}
+    row = {"ticker": "OWN", "current_value": 100, "allocation_pct": 100, "shares": 1}
+    assert pa.compute_risk_metrics([row], 100)["portfolio"] is not None
+    partial = [{**row, "allocation_pct": None}]
+    risk = pa.compute_risk_metrics(partial, 100)
+    assert risk["portfolio"] is None
+    assert risk["holdings"][0]["ticker"] == "OWN"
+    assert risk["holdings"][0]["allocation_pct"] is None
+    assert not pa.compute_portfolio_beta(partial)["has_data"]
+    assert not pa.compute_rolling_volatility(partial)["has_data"]
+    assert not pa.compute_contribution(partial)["has_data"]
+    assert not pa.compute_sector_tilt(partial)["has_data"]
+    assert not pa.compute_conviction_gaps(partial, {})["has_data"]
+    assert not pa.compute_confidence_spectrum(partial, {})["has_data"]
+    index = {"ticker": "INDEX", "available": True, "day_change_pct": 1}
+    assert pa.compute_market_context(partial, [index]) == {
+        "markets": [index], "summary": None, "best_match": None, "has_data": False,
+    }
+    assert pa.compute_risk_metrics([row], 100)["portfolio"] is not None
+    pa._cache.clear()

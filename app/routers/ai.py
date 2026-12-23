@@ -62,6 +62,7 @@ from app.services import (
     holdings_repository,
     narrative_cache,
     portfolio_briefing,
+    portfolio_valuation,
     verdict_pipeline,
 )
 
@@ -989,6 +990,8 @@ def get_portfolio_summary(
 
     if not portfolio_briefing.has_invested_positions(snapshot):
         return portfolio_briefing.empty_position_response(snapshot, mode="ai")
+    if not ai_narrative.valuation_is_complete(snapshot):
+        return portfolio_briefing.build_fallback(snapshot)
 
     def _fallback(snapshot: dict | None) -> dict:
         # Without a snapshot the card has nothing honest to show, so it errors
@@ -1130,7 +1133,12 @@ def get_analytics_insights(
         model=MODEL,
         label="AI analytics insights",
         force_refresh=force_refresh,
-        validator=lambda payload: not _analytics_cache_needs_regeneration(payload),
+        # A cached narrative predates today's quote and cost coverage. Check
+        # the valuation only on a cache hit, without rebuilding every widget.
+        validator=lambda payload: (
+            not _analytics_cache_needs_regeneration(payload)
+            and portfolio_valuation.evaluate(db, portfolio_id).data_quality == "complete"
+        ),
         ttl=CACHE_TTL,
     )
 
@@ -1175,6 +1183,9 @@ def get_action_plan(
             scan, generate_action_plan(snapshot)
         ),
         fallback=lambda snapshot: action_plan.build_fallback(scan, snapshot),
+        validator=lambda _payload: (
+            portfolio_valuation.evaluate(db, portfolio_id).data_quality == "complete"
+        ),
         model=ACTION_PLAN_MODEL,
         label="Action plan",
         force_refresh=force_refresh,

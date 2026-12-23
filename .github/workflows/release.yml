@@ -868,12 +868,49 @@ jobs:
         run: |
           echo "Artifact ID: $ARTIFACT_ID — $ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
 
-  publish:
-    name: Publish accepted candidate
+  installed-windows:
+    name: Verify staged Windows installation and restore
     needs: [prepare, stage-candidate]
     if: >-
-      ${{ needs.prepare.outputs.publish == 'true'
+      ${{ !cancelled() && needs.prepare.result == 'success'
+      && needs.stage-candidate.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+      ASSET_TOKEN: ${{ needs.prepare.outputs.asset_token }}
+      MANIFEST_SHA256: ${{ needs.stage-candidate.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.stage-candidate.outputs.artifact_id }}
+          path: candidate
+          merge-multiple: true
+      - name: Check same-run installer identity before executing
+        shell: pwsh
+        run: python packaging/release_candidate.py verify candidate --digest "$env:MANIFEST_SHA256"
+      - name: Exercise the installed application on a fresh Windows VM
+        shell: pwsh
+        env:
+          FOLIOORB_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./packaging/windows/verify_installed_candidate.ps1
+
+  publish:
+    name: Publish accepted candidate
+    needs: [prepare, stage-candidate, installed-windows]
+    if: >-
+      ${{ !cancelled() && needs.prepare.outputs.publish == 'true'
       && needs.stage-candidate.result == 'success'
+      && needs.installed-windows.result == 'success'
       && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     environment: release-publication

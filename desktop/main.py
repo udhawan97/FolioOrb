@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 # PyInstaller's --windowed/console=False mode sets sys.stdout/sys.stderr to
 # None (no console attached, no pipe to redirect to). Any print() call would
@@ -603,9 +604,30 @@ def _fsync_parent(path: str) -> None:
         os.close(fd)
 
 
-def _write_binary_file(path: str, payload: bytes) -> str:
+def _check_export_destination(destination: Path, snapshot: Path | None) -> None:
+    """Keep all native exports away from live SQLite files and any source snapshot."""
+    from app.services import backup_service
+
+    live = backup_service.live_db_path()
+    protected = [live] + [
+        Path(f"{live}{suffix}") for suffix in ("-wal", "-shm", "-journal", ".restore-in-progress")
+    ]
+    if snapshot is not None:
+        protected.append(snapshot)
+    resolved = destination.resolve()
+    for item in protected:
+        if (resolved == item.resolve() or
+                (destination.exists() and item.exists() and destination.samefile(item))):
+            raise ValueError("Choose a destination outside the live database and source backup")
+
+
+def _write_binary_file(
+    path: str, payload: bytes | Path, *, expected_sha256: str | None = None
+) -> str:
     """Write through one private sibling temp, then atomically replace the target."""
     target = os.path.abspath(path)
+    snapshot = payload if isinstance(payload, Path) else None
+    _check_export_destination(Path(target), snapshot)
     parent = os.path.dirname(target)
     os.makedirs(parent, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
@@ -617,9 +639,21 @@ def _write_binary_file(path: str, payload: bytes) -> str:
         except OSError:
             pass
         with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
+            if snapshot is not None:
+                with snapshot.open("rb") as source:
+                    shutil.copyfileobj(source, handle)
+            else:
+                handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        if snapshot is not None:
+            from app.services import backup_service, update_downloader
+
+            staged = Path(temp_name)
+            if (update_downloader.compute_sha256(staged) != expected_sha256
+                    or not backup_service.verify_vault_backup(staged)):
+                raise ValueError("Backup changed during export")
+        _check_export_destination(Path(target), snapshot)
         os.replace(temp_name, target)
         try:
             _fsync_parent(target)
@@ -688,11 +722,12 @@ class _NativeBridge:  # pylint: disable=too-few-public-methods
         try:
             import webview
 
-            from app.services import backup_service
+            from app.services import backup_service, update_downloader
 
             source = backup_service.resolve_backup_name(name)
             if not source.exists() or not backup_service.verify_vault_backup(source):
                 return {"saved": False, "path": None, "error": "unverified_backup"}
+            digest = update_downloader.compute_sha256(source)
             window = webview.active_window()
             if window is None:
                 return {"saved": False, "path": None}
@@ -702,7 +737,7 @@ class _NativeBridge:  # pylint: disable=too-few-public-methods
             path = result[0] if isinstance(result, (list, tuple)) else result
             if not path:
                 return {"saved": False, "path": None}
-            shutil.copyfile(source, path)
+            _write_binary_file(path, source, expected_sha256=digest)
             return {"saved": True, "path": path}
         except Exception as exc:  # pylint: disable=broad-except
             return {"saved": False, "path": None, "error": type(exc).__name__}
@@ -783,6 +818,58 @@ class _NativeBridge:  # pylint: disable=too-few-public-methods
             return {"opened": False, "error": type(exc).__name__}
 
 
+class _WindowsClose:
+    """Keep WinForms pumping until WebView2 can run its private-data cleanup."""
+
+    def __init__(self, window):
+        self._window = window
+        self._lock = threading.Lock()
+        self._requested = False
+        self._accepted = False
+        self._ready = threading.Event()
+        # pywebview clears loaded on navigation. Only initial readiness matters.
+        window.events.loaded += self._ready.set
+        window.events.closing += self._on_closing
+        window.events.closed += self._on_closed
+
+    def _on_closing(self) -> bool:
+        with self._lock:
+            if self._accepted:
+                return False
+            if self._ready.is_set():
+                self._accepted = True
+                return True
+        self.request()
+        return False
+
+    def _on_closed(self) -> None:
+        with self._lock:
+            self._accepted = True
+            self._ready.set()
+
+    def request(self) -> None:
+        with self._lock:
+            if self._requested or self._accepted:
+                return
+            self._requested = True
+        threading.Thread(target=self._destroy_when_ready, daemon=True).start()
+
+    def _destroy_when_ready(self) -> None:
+        self._ready.wait(15)
+        with self._lock:
+            if self._accepted or self._window.events.closed.is_set():
+                return
+            ready = self._ready.is_set()
+        if not ready:
+            _hard_exit(1)
+            return
+        # destroy invokes the synchronous closing callback on the UI thread.
+        try:
+            self._window.destroy()
+        except Exception:
+            _hard_exit(1)
+
+
 def _launch_window(base_url: str) -> int:
     """Create the native window (with menu + exit hook) and run the UI loop."""
     import webbrowser
@@ -799,10 +886,7 @@ def _launch_window(base_url: str) -> int:
     except Exception:  # pylint: disable=broad-except
         pass
 
-    # `?app=1` tells the dashboard it's running inside the native WebView so it
-    # can switch to a lighter rendering profile (no backdrop-filter, fewer
-    # ambient animations) for smooth scrolling. The in-browser experience is
-    # unaffected. Tab switching is client-side, so this query persists.
+    # Request the lighter rendering profile for the native WebView.
     start_url = f"{base_url}/?app=1" + ("&rollback=1" if offer_rollback else "")
     window = webview.create_window(
         "FolioOrb",
@@ -822,19 +906,18 @@ def _launch_window(base_url: str) -> int:
     except Exception:  # pylint: disable=broad-except
         pass
 
-    # Let the update installer quit the app so a launched installer can replace
-    # files the running app would otherwise hold open. Falls back to a hard exit
-    # if the window can't be destroyed cleanly.
+    # Let the installer release files held by the running app.
     def _quit_app() -> None:
         try:
             window.destroy()
         except Exception:  # pylint: disable=broad-except
             _hard_exit(0)
 
+    quit_hook = _WindowsClose(window).request if sys.platform == "win32" else _quit_app
     try:
         from app.services import update_installer
 
-        update_installer.register_exit_hook(_quit_app)
+        update_installer.register_exit_hook(quit_hook)
     except Exception:  # pylint: disable=broad-except
         pass
 
@@ -852,11 +935,8 @@ def _launch_window(base_url: str) -> int:
         except Exception:  # pylint: disable=broad-except
             pass
 
-    # A native menu with "Check for Updates…" (per the update-system design) and
-    # an escape hatch to the default browser. pywebview cannot inject into the
-    # standard macOS application menu, so these live under a custom top-level
-    # menu. Wrapped defensively: a pywebview build without the menu API still
-    # launches the window normally.
+    # pywebview needs a custom top-level menu on macOS. Launch without it on
+    # builds lacking the menu API.
     try:
         import webview.menu as wm
 
@@ -874,25 +954,16 @@ def _launch_window(base_url: str) -> int:
     except (ImportError, AttributeError, TypeError):
         webview.start()
 
-    # webview.start() has returned — the window was closed (by the user, or by
-    # _quit_app for an install/rollback handoff). Return; __main__ terminates
-    # the process via _hard_exit.
+    # The UI loop ended. __main__ terminates the process via _hard_exit.
     return 0
 
 
 def _hard_exit(code: int) -> None:
     """Terminate the process immediately, bypassing interpreter finalization.
 
-    Every exit path funnels through here. A normal ``SystemExit``/return would
-    run ``Py_FinalizeEx``, which flushes stdout/stderr while the still-running
-    daemon threads (uvicorn's server thread, the cache-warmup thread, the
-    update-check scheduler) may be mid-write to those same buffered streams. If a
-    daemon holds the buffer lock at that moment, CPython aborts with a fatal
-    ``_enter_buffered_busy`` error — surfacing as a macOS "FolioOrb quit
-    unexpectedly" crash dialog on every quit (reproduced deterministically in the
-    frozen build). A desktop app being closed needs no graceful teardown: daemon
-    threads die with the process and the OS reclaims the loopback socket, so we
-    flush what we can and skip finalization entirely.
+    Every exit path funnels through here. During Py_FinalizeEx, flushing a stream
+    locked by a daemon thread can abort CPython with ``_enter_buffered_busy``
+    and show the macOS crash dialog. Flush what we can before exiting directly.
     """
     for stream in (sys.stdout, sys.stderr):
         try:

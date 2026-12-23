@@ -13,11 +13,11 @@ import math
 from typing import Callable
 
 from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import PortfolioSnapshot, RealizedTrade
-from app.services import financial_currency, holdings_repository
+from app.models import Holding, Portfolio, PortfolioSnapshot, RealizedTrade
+from app.services import financial_currency, holdings_repository, write_serialization
+from app.services.cost_basis import has_average_cost, usd_amount
 from app.services.stock_service import get_portfolio_quotes, usable_price
 
 QuoteLoader = Callable[[list[str]], list[dict]]
@@ -30,6 +30,10 @@ REPORTING_CURRENCY = financial_currency.REPORTING_CURRENCY
 
 class FinancialArithmeticError(ArithmeticError):
     """Financial facts cannot be represented by finite reporting arithmetic."""
+
+
+class PortfolioChanged(Exception):
+    """The portfolio disappeared or changed during price discovery."""
 
 
 def require_finite_amounts(*values: float) -> None:
@@ -49,20 +53,30 @@ class PortfolioValuation:  # pylint: disable=too-many-instance-attributes
     holdings: list[dict]
     total_value: float
     total_daily_change: float
-    total_cost_basis: float
-    total_return_cost_basis: float
-    total_unrealized_gain: float
-    realized_gain: float
-    total_return: float
-    total_return_pct: float
+    total_cost_basis: float | None
+    total_return_cost_basis: float | None
+    total_unrealized_gain: float | None
+    realized_gain: float | None
+    total_return: float | None
+    total_return_pct: float | None
     data_quality: str
     missing_tickers: tuple[str, ...]
     foreign_currency_tickers: tuple[str, ...]
+    missing_cost_tickers: tuple[str, ...]
+    unknown_cost_trade_count: int
     excluded_realized_trade_count: int
     realized_data_quality: str
     expected_position_count: int
     priced_position_count: int
     snapshot_recorded: bool
+
+    @property
+    def cost_coverage(self) -> dict:
+        """Expose missing cost separately from missing quotes or foreign currency."""
+        return {
+            "missing_cost_tickers": list(self.missing_cost_tickers),
+            "unknown_cost_trade_count": self.unknown_cost_trade_count,
+        }
 
     @property
     def degraded(self) -> bool:
@@ -79,10 +93,11 @@ class PortfolioValuation:  # pylint: disable=too-many-instance-attributes
 class PortfolioPerformance:
     """Stored realized-trade ledger and daily valuation history."""
 
-    realized_gain: float
+    realized_gain: float | None
     realized_by_ticker: dict[str, dict]
     trades: list[dict]
     history: list[dict]
+    unknown_cost_trade_count: int
     excluded_realized_trade_count: int
     realized_data_quality: str
 
@@ -109,12 +124,16 @@ def _realized_stats(db: Session, portfolio_id: int) -> dict[str, dict]:
                 "sale_proceeds": 0.0,
                 "cost_basis": 0.0,
                 "realized_gain": 0.0,
+                "unknown_cost_count": 0,
             },
         )
         item["shares_sold"] += shares
         item["sale_proceeds"] += shares * float(trade.sale_price or 0.0)
-        item["cost_basis"] += shares * float(trade.avg_cost or 0.0)
-        item["realized_gain"] += float(trade.realized_gain or 0.0)
+        if has_average_cost(trade.avg_cost):
+            item["cost_basis"] += shares * trade.avg_cost
+            item["realized_gain"] += float(trade.realized_gain or 0.0)
+        else:
+            item["unknown_cost_count"] += 1
 
     for item in stats.values():
         require_finite_amounts(*item.values())
@@ -123,9 +142,12 @@ def _realized_stats(db: Session, portfolio_id: int) -> dict[str, dict]:
         item["avg_sell_price"] = (
             item["sale_proceeds"] / shares_sold if shares_sold > 0 else None
         )
-        item["avg_cost"] = cost_basis / shares_sold if shares_sold > 0 else None
+        item["avg_cost"] = (
+            cost_basis / shares_sold if shares_sold > 0 and not item["unknown_cost_count"] else None
+        )
         item["total_return_pct"] = (
-            item["realized_gain"] / cost_basis * 100 if cost_basis > 0 else None
+            item["realized_gain"] / cost_basis * 100
+            if cost_basis > 0 and not item["unknown_cost_count"] else None
         )
         require_finite_amounts(*(value for value in item.values() if value is not None))
     return stats
@@ -136,6 +158,7 @@ def _realized_gain(db: Session, portfolio_id: int) -> float:
         db.query(func.count(RealizedTrade.id), func.sum(RealizedTrade.realized_gain))
         .filter(
             RealizedTrade.portfolio_id == portfolio_id,
+            RealizedTrade.avg_cost > 0,
             financial_currency.trusted_reporting_fact_clause(
                 RealizedTrade.sale_currency,
                 RealizedTrade.sale_price_source,
@@ -149,6 +172,21 @@ def _realized_gain(db: Session, portfolio_id: int) -> float:
         return 0.0
     require_finite_amounts(total)
     return round(float(total), 2)
+
+
+def validate_pending_sale(db: Session, trade: RealizedTrade) -> None:
+    """Check known amounts for overflow even when some older sales lack cost."""
+    realized = _realized_stats(db, trade.portfolio_id)
+    previous = realized.get(str(trade.ticker), {})
+    cost = trade.shares_sold * trade.avg_cost
+    require_finite_amounts(
+        _realized_gain(db, trade.portfolio_id) + trade.realized_gain,
+        sum(item["cost_basis"] for item in realized.values()) + cost,
+        previous.get("shares_sold", 0.0) + trade.shares_sold,
+        previous.get("sale_proceeds", 0.0) + trade.shares_sold * trade.sale_price,
+        previous.get("cost_basis", 0.0) + cost,
+        previous.get("realized_gain", 0.0) + trade.realized_gain,
+    )
 
 
 def validate_stored_financial_totals(db: Session, portfolio_id: int) -> None:
@@ -263,26 +301,14 @@ def discard_today_snapshot(db: Session, portfolio_id: int) -> None:
         db.delete(snapshot)
 
 
-def _upsert_snapshot(db: Session, valuation: PortfolioValuation) -> bool:
-    stage_today_snapshot(db, valuation)
-
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        snapshot = _today_snapshot(db, valuation.portfolio_id)
-        if snapshot is None:
-            return False
-        _apply_snapshot(snapshot, valuation)
-        db.commit()
-    return True
+def _portfolio_identity(db: Session, portfolio_id: int):
+    return (
+        db.query(Portfolio.name, Portfolio.created_at, Portfolio.description)
+        .filter(Portfolio.id == portfolio_id)
+        .one_or_none()
+    )
 
 
-# This orchestration intentionally keeps quote quality, financial totals, and
-# snapshot eligibility in one auditable calculation path. Which currency a row is
-# priced in belongs to that same path — it decides whether the row is addable at
-# all — so it is counted here rather than split into a pass that could disagree.
-# pylint: disable=too-many-statements,too-many-branches
 def evaluate(
     db: Session,
     portfolio_id: int,
@@ -291,16 +317,51 @@ def evaluate(
     record_snapshot: bool = False,
 ) -> PortfolioValuation:
     """Build one Portfolio valuation and optionally record safe daily history."""
+    loader = quote_loader or get_portfolio_quotes
+    identity = _portfolio_identity(db, portfolio_id) if record_snapshot else None
     holdings = holdings_repository.active(db, portfolio_id)
+    tickers = [str(holding.ticker) for holding in holdings]
+    if not record_snapshot:
+        return _value_holdings(db, portfolio_id, holdings, loader(tickers))
+
+    # Only the quote request survives discovery. A sale, reclassification or
+    # new holding can commit while the provider is working. Re-read both sides
+    # of the ledger inside the same writer reservation as the snapshot upsert.
+    db.rollback()
+    quotes = loader(tickers)
+    try:
+        write_serialization.begin_financial_write(db)
+        db.expire_all()
+        if identity is None or _portfolio_identity(db, portfolio_id) != identity:
+            raise PortfolioChanged("Portfolio changed while loading prices. Refresh and try again.")
+        holdings = holdings_repository.active(db, portfolio_id)
+        valuation = _value_holdings(db, portfolio_id, holdings, quotes)
+        if valuation.data_quality == "complete":
+            stage_today_snapshot(db, valuation)
+            db.commit()
+            valuation.snapshot_recorded = True
+        else:
+            db.rollback()
+        return valuation
+    except Exception:
+        db.rollback()
+        raise
+
+
+# Quote quality, financial totals and snapshot eligibility use one calculation.
+# pylint: disable=too-many-statements,too-many-branches
+def _value_holdings(
+    db: Session, portfolio_id: int, holdings: list[Holding], quotes: list[dict]
+) -> PortfolioValuation:
     by_ticker = {str(holding.ticker): holding for holding in holdings}
-    quotes = (quote_loader or get_portfolio_quotes)(list(by_ticker))
     quotes_by_ticker = {str(quote.get("ticker") or ""): quote for quote in quotes}
     realized_stats = _realized_stats(db, portfolio_id)
+    unknown_cost_trade_count = sum(item["unknown_cost_count"] for item in realized_stats.values())
     excluded_realized_trade_count = _excluded_realized_trade_count(
         db, portfolio_id
     )
     realized_data_quality = (
-        "partial" if excluded_realized_trade_count else "complete"
+        "partial" if excluded_realized_trade_count or unknown_cost_trade_count else "complete"
     )
 
     rows: list[dict] = []
@@ -309,6 +370,7 @@ def evaluate(
     total_cost_basis = 0.0
     priced_tickers: set[str] = set()
     foreign_tickers: set[str] = set()
+    missing_cost_tickers: set[str] = set()
 
     for ticker, holding in by_ticker.items():
         quote = quotes_by_ticker.get(ticker, {})
@@ -316,6 +378,9 @@ def evaluate(
         shares = float(holding.shares or 0.0)
         avg_cost = float(holding.avg_cost or 0.0)
         is_watchlist = bool(holding.is_watchlist)
+        missing_cost = not is_watchlist and shares > 0 and not has_average_cost(avg_cost)
+        if missing_cost:
+            missing_cost_tickers.add(ticker)
         currency = _quote_currency(quote) if current_price is not None else None
         # A price in another currency is not a dollar figure, so it cannot join
         # a dollar sum. The row is still built — the user owns the position and
@@ -344,18 +409,19 @@ def evaluate(
         addable = bool(addable and cost_basis is not None and daily_value_change is not None)
         unrealized_gain = (
             current_value - cost_basis if addable and cost_basis > 0 else
-            0.0 if addable else None
+            0.0 if addable and not missing_cost else None
         )
         unrealized_gain_pct = (
             unrealized_gain / cost_basis * 100 if addable and cost_basis > 0 else
-            0.0 if addable else None
+            0.0 if addable and not missing_cost else None
         )
         realized = realized_stats.get(ticker, {})
         combined_cost_basis = (cost_basis or 0.0) + float(realized.get("cost_basis") or 0.0)
         combined_gain = (unrealized_gain or 0.0) + float(realized.get("realized_gain") or 0.0)
         total_return_pct = (
             combined_gain / combined_cost_basis * 100
-            if addable and combined_cost_basis > 0 else None
+            if addable and combined_cost_basis > 0
+            and not missing_cost and not realized.get("unknown_cost_count") else None
         )
 
         if any(value is not None and not math.isfinite(value) for value in (
@@ -368,7 +434,8 @@ def evaluate(
         if not is_watchlist and addable:
             total_value += current_value
             total_daily_change += daily_value_change
-            total_cost_basis += cost_basis
+            if not missing_cost:
+                total_cost_basis += cost_basis
             if shares > 0:
                 priced_tickers.add(ticker)
         elif not is_watchlist and shares > 0 and currency and not _is_reporting_currency(currency):
@@ -381,11 +448,17 @@ def evaluate(
                 "name": quote.get("name") or ticker,
                 "shares": shares if math.isfinite(shares) else None,
                 "current_price": current_price,
-                "avg_cost": round(avg_cost, 2) if math.isfinite(avg_cost) else None,
+                "avg_cost": usd_amount(avg_cost) if math.isfinite(avg_cost) else None,
                 "current_value": round(current_value, 2) if current_value is not None else None,
-                "cost_basis": round(cost_basis, 2) if cost_basis is not None else None,
-                "unrealized_gain": round(unrealized_gain, 2) if addable else None,
-                "unrealized_gain_pct": round(unrealized_gain_pct, 2) if addable else None,
+                "cost_basis": (
+                    usd_amount(cost_basis) if cost_basis is not None and not missing_cost else None
+                ),
+                "unrealized_gain": (
+                    round(unrealized_gain, 2) if unrealized_gain is not None else None
+                ),
+                "unrealized_gain_pct": (
+                    round(unrealized_gain_pct, 2) if unrealized_gain_pct is not None else None
+                ),
                 "total_return_pct": (
                     round(total_return_pct, 2) if total_return_pct is not None else None
                 ),
@@ -415,10 +488,6 @@ def evaluate(
 
     require_finite_amounts(total_value, total_daily_change, total_cost_basis)
 
-    for row in rows:
-        if total_value > 0 and counts_toward_totals(row):
-            row["allocation_pct"] = round(row["current_value"] / total_value * 100, 1)
-
     expected_tickers = {
         str(holding.ticker)
         for holding in holdings
@@ -428,6 +497,11 @@ def evaluate(
     # Both reasons leave a position out of the totals, so both bear on quality;
     # they are reported apart only so the UI can say which one applies.
     unpriced_tickers = expected_tickers - priced_tickers
+    for row in rows:
+        if unpriced_tickers:
+            row["allocation_pct"] = None
+        elif total_value > 0 and counts_toward_totals(row):
+            row["allocation_pct"] = round(row["current_value"] / total_value * 100, 1)
     missing_tickers = tuple(sorted(unpriced_tickers - foreign_tickers))
     if not expected_tickers or not unpriced_tickers:
         data_quality = "complete"
@@ -435,19 +509,20 @@ def evaluate(
         data_quality = "partial"
     else:
         data_quality = "unavailable"
-    if excluded_realized_trade_count and data_quality == "complete":
+    incomplete_cost = bool(missing_cost_tickers or unknown_cost_trade_count)
+    if (excluded_realized_trade_count or incomplete_cost) and data_quality == "complete":
         data_quality = "partial"
 
     total_unrealized_gain = round(
-        sum(row["unrealized_gain"] for row in rows if counts_toward_totals(row)),
+        sum(row["unrealized_gain"] for row in rows
+            if counts_toward_totals(row) and row["unrealized_gain"] is not None),
         2,
     )
     realized_gain = _realized_gain(db, portfolio_id)
-    realized_cost_basis = round(
-        sum(float(item.get("cost_basis") or 0.0) for item in realized_stats.values()),
-        2,
+    realized_cost_basis = usd_amount(
+        sum(item["cost_basis"] for item in realized_stats.values())
     )
-    total_return_cost_basis = round(total_cost_basis + realized_cost_basis, 2)
+    total_return_cost_basis = usd_amount(total_cost_basis + realized_cost_basis)
     total_return = round(total_unrealized_gain + realized_gain, 2)
     total_return_pct = (
         total_return / total_return_cost_basis * 100 if total_return_cost_basis > 0 else 0.0
@@ -456,29 +531,28 @@ def evaluate(
         total_unrealized_gain, realized_gain, realized_cost_basis,
         total_return_cost_basis, total_return, total_return_pct,
     )
-    valuation = PortfolioValuation(
+    return PortfolioValuation(
         portfolio_id=portfolio_id,
         holdings=rows,
         total_value=round(total_value, 2),
         total_daily_change=round(total_daily_change, 2),
-        total_cost_basis=round(total_cost_basis, 2),
-        total_return_cost_basis=total_return_cost_basis,
-        total_unrealized_gain=total_unrealized_gain,
-        realized_gain=realized_gain,
-        total_return=total_return,
-        total_return_pct=round(total_return_pct, 2),
+        total_cost_basis=None if missing_cost_tickers else usd_amount(total_cost_basis),
+        total_return_cost_basis=None if incomplete_cost else total_return_cost_basis,
+        total_unrealized_gain=None if missing_cost_tickers else total_unrealized_gain,
+        realized_gain=None if unknown_cost_trade_count else realized_gain,
+        total_return=None if incomplete_cost else total_return,
+        total_return_pct=None if incomplete_cost else round(total_return_pct, 2),
         data_quality=data_quality,
         missing_tickers=missing_tickers,
         foreign_currency_tickers=foreign_currency_tickers,
+        missing_cost_tickers=tuple(sorted(missing_cost_tickers)),
+        unknown_cost_trade_count=unknown_cost_trade_count,
         excluded_realized_trade_count=excluded_realized_trade_count,
         realized_data_quality=realized_data_quality,
         expected_position_count=len(expected_tickers),
         priced_position_count=len(priced_tickers),
         snapshot_recorded=False,
     )
-    if record_snapshot and data_quality == "complete":
-        valuation.snapshot_recorded = _upsert_snapshot(db, valuation)
-    return valuation
 
 
 def load_performance(
@@ -489,9 +563,13 @@ def load_performance(
 ) -> PortfolioPerformance:
     """Load stored realized returns and daily history without fetching quotes."""
     realized_stats = _realized_stats(db, portfolio_id)
+    unknown_cost_trade_count = sum(item["unknown_cost_count"] for item in realized_stats.values())
+    for item in realized_stats.values():
+        if item["unknown_cost_count"]:
+            item["realized_gain"] = item["cost_basis"] = None
     excluded_realized_trade_count = _excluded_realized_trade_count(db, portfolio_id)
     realized_data_quality = (
-        "partial" if excluded_realized_trade_count else "complete"
+        "partial" if excluded_realized_trade_count or unknown_cost_trade_count else "complete"
     )
     trades = (
         db.query(RealizedTrade)
@@ -519,7 +597,8 @@ def load_performance(
             float(snapshot.total_return or 0.0),
         )
     return PortfolioPerformance(
-        realized_gain=_realized_gain(db, portfolio_id),
+        realized_gain=None if unknown_cost_trade_count else _realized_gain(db, portfolio_id),
+        unknown_cost_trade_count=unknown_cost_trade_count,
         realized_by_ticker=realized_stats,
         trades=[
             {
@@ -528,7 +607,7 @@ def load_performance(
                 "shares_sold": round(float(trade.shares_sold or 0.0), 4),
                 "sale_price": float(trade.sale_price or 0.0),
                 "avg_cost": float(trade.avg_cost or 0.0),
-                "realized_gain": float(trade.realized_gain or 0.0),
+                "realized_gain": trade.realized_gain if has_average_cost(trade.avg_cost) else None,
                 "sale_currency": str(trade.sale_currency),
                 "sale_price_source": str(trade.sale_price_source),
                 "total_return_pct": (
@@ -541,7 +620,7 @@ def load_performance(
             }
             for trade in trades
         ],
-        history=[] if excluded_realized_trade_count else [
+        history=[] if realized_data_quality != "complete" else [
             {
                 "date": snapshot.snapshot_date,
                 "total_value": float(snapshot.total_value or 0.0),

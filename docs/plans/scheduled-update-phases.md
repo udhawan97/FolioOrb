@@ -442,3 +442,57 @@ in actual Safari. No automatic import, saved file history, provider calls or AI 
 Rollback a rejected dependency input and its three locks together through a reviewed
 PR; retain the independent lint repair and accurate Phase5A history, appending the
 rollback evidence. Current results and integration state belong in PR127.
+
+### 2026-12-23 · 5.17.0 source candidate
+
+From main `489950d`, review of phases 3, 4, 5A and 6A found stale import,
+valuation and recovery states. The candidate reconciles an uncertain CSV result,
+checks current holdings at write time and keeps missing acquisition cost unknown.
+New sales and blending require a confirmed cost. A data rollback retains current
+provider settings unless the user separately requests saved settings.
+The source transition fixture covered 5.16.1 to 5.17.0, including a restart
+and a restore. Safari exercised lost confirmation and refresh recovery.
+Phase 5B remains separate.
+
+For 6B the Release workflow now verifies the exact staged EXE on a disposable
+Windows x64 runner. Require the PR checks, artifact IDs, installer hashes and
+owner review in `packaging/RELEASE_ACCEPTANCE.md`. A silent reinstall does
+not establish a cross-version upgrade, downgrade or interactive accessibility.
+Track hosted results on the PR and qualification against the publication run.
+On failure, retain the previous release and verified backups. Revert coupled
+source and tests together through review. Never replay a pending restore with
+an older binary or reset a user's profile to back out a source change.
+
+### Windows close during startup · PR 135
+
+On `9848de6`, the Windows installer built in run `51412093064` opened its
+window and created a verified backup. An immediate close left the app running
+after 30 seconds in `51416889716` and `51418565449`. A separate trial on the
+same bytes waited ten seconds before the fixture and completed reinstall and
+restore. Both macOS build attempts lacked a hosted runner. No release was staged.
+
+Keep the immediate close test. Require a successful exit for both window close
+and restore, then verify recovery after restart. Run the desktop exit and
+release candidate tests, both Python suites, Node, Pylint and a fresh Windows
+build. Check the previous installer, upgrade and downgrade on disposable data.
+Repeat acceptance for the exact paired installers before owner approval.
+
+### Target re-entry and sale precision · PR 135
+
+Two isolated checks failed on `b284fe6`. Returning a research position restored
+a hidden 100% target over another 100%. A sale of 100,000 shares at $0.0101
+with a $0.0099 average cost recorded $10 of gain instead of $20. A simulated
+USD quote reproduced the same discrepancy on both reduction and removal.
+
+- **Plan** — Keep the other allocations unchanged. If the returning target would
+  exceed the remaining weight, leave that row unassigned. Test concurrent saves,
+  an archived research position, valid partial targets and explicit zero.
+- **Sales** — Preserve per-share inputs and verified USD prices. Round the final
+  amounts for each sale and sum the recorded gains. Check the ledger, correction,
+  annual recap, table and CSV. Verify that a date edit preserves an old gain.
+- **Recovery and release** — Repeat the isolated upgrade, failed update, restore
+  and restart. Track exact test counts and the fresh build-only Mac and Windows
+  run on [PR 135](https://github.com/udhawan97/FolioOrb/pull/135). Keep the
+  accepted release and backups in place until both installers from the intended
+  publication run are verified and approved. Revert source changes together
+  through review if necessary. Never rewrite past trades to undo a code change.

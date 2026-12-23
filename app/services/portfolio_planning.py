@@ -13,13 +13,23 @@ from typing import Callable
 from sqlalchemy.orm import Session
 
 from app.models import Holding
-from app.services import holdings_repository, portfolio_lifecycle, portfolio_valuation
+from app.services import (
+    holdings_repository,
+    portfolio_lifecycle,
+    portfolio_valuation,
+    write_serialization,
+)
 from app.services.dca_service import apply_to_holding
 from app.services.stock_service import get_portfolio_quotes
 
 QuoteLoader = Callable[[list[str]], list[dict]]
 TARGET_TOTAL_BPS = 10_000
 MAX_REHEARSAL_CASH = Decimal("100000000.00")
+
+
+def _owned_position(is_watchlist: bool | None, shares: float | None) -> bool:
+    # A nullable watchlist flag must be explicitly false to qualify for targets.
+    return is_watchlist is False and (shares or 0) > 0
 
 
 def _eligible_holdings(db: Session, portfolio_id: int) -> list[Holding]:
@@ -30,13 +40,10 @@ def _eligible_holdings(db: Session, portfolio_id: int) -> list[Holding]:
     applied here.  The repository already guarantees ascending-id order, so the
     local ORDER BY goes with the query.
     """
-    # `is_watchlist is False` rather than `not holding.is_watchlist`: the column
-    # is nullable, and the SQL predicate this replaced (`is_(False)`) excluded a
-    # NULL row. Keeping that exact semantic makes the swap behaviour-preserving.
     return [
         holding
         for holding in holdings_repository.active(db, portfolio_id)
-        if holding.is_watchlist is False and (holding.shares or 0) > 0
+        if _owned_position(holding.is_watchlist, holding.shares)
     ]
 
 
@@ -79,6 +86,27 @@ def target_snapshot(db: Session, portfolio_id: int) -> dict:
     }
 
 
+def reconcile_returning_target(
+    db: Session, holding: Holding, *, is_watchlist: bool | None, shares: float | None,
+) -> None:
+    """Drop only a returning target that no longer fits the active plan.
+
+    Call under the financial writer before applying the edit. The current
+    snapshot still excludes this position, so its remaining weight is available.
+    """
+    target = holding.target_weight_bps
+    if not holding.is_active or not _valid_target(target) or target == 0:
+        return
+    if _owned_position(holding.is_watchlist, holding.shares):
+        return
+    returning = _owned_position(
+        holding.is_watchlist if is_watchlist is None else is_watchlist,
+        holding.shares if shares is None else shares,
+    )
+    if returning and target > target_snapshot(db, holding.portfolio_id)["remaining_bps"]:
+        holding.target_weight_bps = None
+
+
 def replace_targets(
     db: Session,
     portfolio_id: int,
@@ -89,11 +117,6 @@ def replace_targets(
     if len(ids) != len(set(ids)):
         raise ValueError("Each eligible holding may appear only once")
 
-    eligible = _eligible_holdings(db, portfolio_id)
-    by_id = {holding.id: holding for holding in eligible}
-    if set(ids) != set(by_id):
-        raise ValueError("Targets must include every eligible holding in this portfolio")
-
     for _holding_id, value in assignments:
         if value is not None and not _valid_target(value):
             raise ValueError("Target weights must be whole basis points from 0 to 10,000")
@@ -102,13 +125,21 @@ def replace_targets(
         raise ValueError("Target weights cannot total more than 10,000 basis points")
 
     try:
+        write_serialization.begin_financial_write(db)
+        # The caller may already have loaded a holding before waiting for the writer.
+        db.expire_all()
+        by_id = {h.id: h for h in _eligible_holdings(db, portfolio_id)}
+        if set(ids) != set(by_id):
+            raise ValueError("Targets must include every eligible holding in this portfolio")
         for holding_id, value in assignments:
             by_id[holding_id].target_weight_bps = value
+        db.flush()
+        saved = target_snapshot(db, portfolio_id)
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return target_snapshot(db, portfolio_id)
+    return saved
 
 
 def build_target_plan(
@@ -154,6 +185,7 @@ def build_target_plan(
 
     return {
         **target,
+        **valuation.cost_coverage,
         "reporting_currency": portfolio_valuation.REPORTING_CURRENCY,
         "known_value": valuation.total_value,
         "valuation_quality": valuation.data_quality,
@@ -249,6 +281,7 @@ def rehearse_buy(
         "projected_selected_allocation_pct": selected_allocation,
         "projected_largest_position_pct": largest_allocation,
         "allocation_available": allocation_available,
+        **valuation.cost_coverage,
         "valuation_quality": valuation.data_quality,
         "missing_tickers": list(valuation.missing_tickers),
         "foreign_currency_tickers": list(valuation.foreign_currency_tickers),
@@ -289,13 +322,15 @@ def build_all_books_overview(
                 record_snapshot=False,
             )
             quality = (
-                "empty" if valuation.expected_position_count == 0 else valuation.data_quality
+                "empty" if valuation.expected_position_count == 0
+                and valuation.data_quality == "complete" else valuation.data_quality
             )
             items.append({
                 "portfolio_id": portfolio.id,
                 "name": str(portfolio.name),
                 "known_value_usd": valuation.total_value,
                 "data_quality": quality,
+                **valuation.cost_coverage,
                 "expected_position_count": valuation.expected_position_count,
                 "priced_position_count": valuation.priced_position_count,
                 "missing_tickers": list(valuation.missing_tickers),

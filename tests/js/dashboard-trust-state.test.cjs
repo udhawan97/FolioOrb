@@ -77,14 +77,50 @@ test("native holding prices retain units while unavailable values stay unknown",
     assert.equal(isReportingHolding({ current_value: 1000, currency: "GBp" }), false);
 });
 
-test("authoritative unavailable loads replace cached membership and recover without stale rows", async () => {
+test("startup purges legacy financial payloads without reading holdings or losing preferences", () => {
+    const saved = new Map([
+        ["folioorb-portfolio-value-v1:12", "old rows"],
+        ["folioorb-portfolio-value-v2:12", "old notes"],
+        ["foliosense-portfolio-value-v1:3", "older rows"],
+        ["folioorb-active-portfolio", "12"],
+        ["folioorb-theme", "dark"],
+    ]);
+    const localStorage = {
+        get length() { return saved.size; },
+        key: index => [...saved.keys()][index],
+        removeItem: key => saved.delete(key),
+    };
+    const { clearLegacyPortfolioValues } = loadFunctions(["clearLegacyPortfolioValues"], { localStorage });
+    clearLegacyPortfolioValues();
+    assert.deepEqual([...saved], [["folioorb-active-portfolio", "12"], ["folioorb-theme", "dark"]]);
+    assert.doesNotMatch(dashboardSource, /hydratePortfolioFromCache|persistPortfolioValueCache|readPortfolioValueCache/);
+    assert.ok(dashboardSource.indexOf("clearLegacyPortfolioValues();") < dashboardSource.indexOf("migrateLegacyStorageKeys()"));
+});
+
+test("a delayed response for a prior portfolio never paints or loads trends", async () => {
+    let resolve;
+    const workspace = { id: 1, json: () => new Promise(done => { resolve = done; }) };
+    const renders = [];
+    const { loadPortfolioValue, sandbox } = valuationHarness(["loadPortfolioValue"], {
+        _portfolioValuePromise: null, _hasLoadedOnce: false,
+        PortfolioWorkspace: workspace,
+        renderPortfolioValueData: data => renders.push(data),
+    });
+    const pending = loadPortfolioValue();
+    workspace.id = 2;
+    resolve({ holdings: [{ticker: "OLD", notes: "private"}] });
+    await pending;
+    assert.deepEqual(renders, []);
+    assert.equal(sandbox._hasLoadedOnce, false);
+});
+
+test("authoritative unavailable loads replace old membership and recover without stale rows", async () => {
     const elements = new Map();
     const get = id => {
         if (!elements.has(id)) elements.set(id, { textContent: "", innerHTML: "", dataset: {}, classList: { add() {}, remove() {} } });
         return elements.get(id);
     };
     let response;
-    let cached;
     const rendered = [];
     const { sandbox, loadPortfolioValue } = valuationHarness([
         "loadPortfolioValue", "renderPortfolioValueData", "describePortfolioSyncQuality", "renderTotalReturn",
@@ -95,10 +131,9 @@ test("authoritative unavailable loads replace cached membership and recover with
         latestHoldings: [{ id: 99, ticker: "REMOVED", shares: 1 }], latestTrendData: {},
         dashboardZone: "overview", colorClass: () => "text-secondary",
         formatSignedCurrency: value => `$${value.toFixed(2)}`,
-        renderHeroPnl() {}, updateHoldingsFilterCounts() {}, renderAllocation() {}, renderPortfolioSnapshot() {},
+        retirePortfolioNarratives() {}, renderHeroPnl() {}, updateHoldingsFilterCounts() {}, renderAllocation() {}, renderPortfolioSnapshot() {},
         loadTrendData: async () => ({}), renderHoldings: () => rendered.push(true),
         scheduleAllocationFocusPanelRefresh() {}, repaintOpenVerdictSparklines() {}, flashValue() {},
-        persistPortfolioValueCache: data => { cached = data; },
     });
     const missing = { id: 1, ticker: "VTI", shares: 2, quote_available: false,
         reporting_eligible: false, current_price: null, current_value: null };
@@ -107,7 +142,6 @@ test("authoritative unavailable loads replace cached membership and recover with
     await loadPortfolioValue();
     assert.equal(sandbox.latestHoldings.length, 1);
     assert.equal(sandbox.latestHoldings[0].id, 1);
-    assert.equal(cached.holdings[0].ticker, "VTI");
     assert.equal(get("holding-count").textContent, 1);
     assert.equal(get("total-value").textContent, "Unavailable");
     assert.equal(get("total-return").innerHTML, "Unavailable");
@@ -129,7 +163,7 @@ test("authoritative unavailable loads replace cached membership and recover with
     assert.equal(get("worst-performer").textContent, "Unavailable");
     assert.equal(get("best-performer").dataset.ticker, "");
     assert.equal(sandbox.latestHoldings.some(row => row.ticker === "VTI"), false);
-    assert.equal(cached.holdings.length, 2);
+    assert.equal(sandbox.latestHoldings.length, 2);
 
     response = { data_quality: "complete", holdings: [], total_value: 0,
         total_return: 0, total_return_pct: 0, total_unrealized_gain: 0, realized_gain: 0 };
@@ -137,7 +171,6 @@ test("authoritative unavailable loads replace cached membership and recover with
     assert.equal(get("total-value").textContent, "$0.00");
     assert.equal(get("total-value-label").textContent, "Total value");
     assert.equal(sandbox.latestHoldings.length, 0);
-    assert.equal(cached.holdings.length, 0);
     assert.match(get("total-return").innerHTML, /\$0\.00/);
     assert.equal(get("portfolio-coverage-notice").hidden, true);
 });
@@ -762,7 +795,7 @@ test("removeHolding reconciles a thrown request before reporting its outcome", a
     const { removeHolding } = loadFunctions(
         ["describeHoldingRemovalOutcome", "removeHolding"],
         {
-            manageHoldingsCache: [{ id: 7, ticker: "VTI", shares: 2 }],
+            manageHoldingsCache: [{ id: 7, ticker: "VTI", shares: 2, avg_cost: 80 }],
             latestHoldings: [],
             promptSaleDetails: async () => ({ sale_price: 100, sale_date: "2026-08-31" }),
             HoldingRemovalLogic: {
@@ -796,7 +829,7 @@ test("removeHolding reconciles an ambiguous server error before reporting", asyn
     const { removeHolding } = loadFunctions(
         ["describeHoldingRemovalOutcome", "removeHolding"],
         {
-            manageHoldingsCache: [{ id: 7, ticker: "VTI", shares: 2 }],
+            manageHoldingsCache: [{ id: 7, ticker: "VTI", shares: 2, avg_cost: 80 }],
             latestHoldings: [],
             promptSaleDetails: async () => ({ sale_price: 100, sale_date: "2026-08-31" }),
             HoldingRemovalLogic: {
@@ -834,7 +867,7 @@ test("a deterministic HTTP conflict keeps its server-proven no-mutation message"
     const { removeHolding } = loadFunctions(
         ["describeHoldingRemovalOutcome", "removeHolding"],
         {
-            manageHoldingsCache: [{ id: 7, ticker: "VTI", shares: 2 }],
+            manageHoldingsCache: [{ id: 7, ticker: "VTI", shares: 2, avg_cost: 80 }],
             latestHoldings: [],
             promptSaleDetails: async () => ({ sale_price: 100, sale_date: "2026-08-31" }),
             HoldingRemovalLogic: {
@@ -862,4 +895,128 @@ test("a deterministic HTTP conflict keeps its server-proven no-mutation message"
 
     assert.equal(reconciliationCalls, 0);
     assert.deepEqual(toasts[0], ["Sale price unavailable — holding kept unchanged", "danger"]);
+});
+
+test("missing open or historical costs keep known prices visible while withholding affected gains", () => {
+    const elements = {};
+    const get = id => elements[id] ||= {};
+    const { renderTotalReturn, describePortfolioSyncQuality, sandbox } = valuationHarness([
+        "renderTotalReturn", "describePortfolioSyncQuality",
+    ], {
+        document: { getElementById: get }, colorClass: () => "neutral",
+        formatSignedCurrency: value => value.toFixed(2),
+    });
+    const open = { data_quality: "partial", missing_cost_tickers: ["AAA"], total_return: null,
+        total_return_pct: null, total_unrealized_gain: null, realized_gain: 0,
+        expected_position_count: 1, priced_position_count: 1 };
+    assert.equal(sandbox.hasCompletePrices(open), true);
+    assert.equal(sandbox.hasCompletePrices({ ...open, missing_tickers: ["ZZZ"] }), false);
+    assert.match(describePortfolioSyncQuality(open).text, /AAA.*positive average cost in Manage/);
+    renderTotalReturn(open);
+    assert.equal(get("total-return").innerHTML, "Unavailable");
+    assert.equal(get("unrealized-gain").innerHTML, "Unavailable");
+    assert.match(get("realized-gain").innerHTML, /0\.00/);
+    const legacy = { ...open, missing_cost_tickers: [], unknown_cost_trade_count: 1,
+        realized_gain: null, total_unrealized_gain: 12 };
+    renderTotalReturn(legacy);
+    assert.equal(get("total-return-pct").innerHTML, "Unavailable");
+    assert.equal(get("realized-gain").innerHTML, "Unavailable");
+    assert.match(get("unrealized-gain").innerHTML, /12\.00/);
+    assert.match(describePortfolioSyncQuality(legacy).text, /1 past sale without/);
+});
+
+test("realized sale prices and average costs retain fractional cents in both columns", () => {
+    const rows = [];
+    const table = { insertRow: () => { const row = {}; rows.push(row); return row; } };
+    const { renderRealizedTable } = valuationHarness(["renderRealizedTable"], {
+        document: { getElementById: () => table },
+        valueClass: () => "neutral", inlineJsString: JSON.stringify, escapeHtml: String,
+    });
+    const trade = { ticker: "TINY", shares_sold: 1 };
+    renderRealizedTable([
+        { ...trade, id: 1, sale_price: 0.00001, avg_cost: 0.00006 },
+        { ...trade, id: 2, sale_price: 0.00006, avg_cost: 0.00001 },
+        { ...trade, id: 3, sale_price: 0.004, avg_cost: 32 },
+        { ...trade, id: 4, sale_price: null, avg_cost: null },
+        { ...trade, id: 5, sale_price: 0.0101, avg_cost: 0.0099 },
+        { ...trade, id: 6, sale_price: 0.0124, avg_cost: 0.0101 },
+        { ...trade, id: 7, sale_price: 1.005, avg_cost: 1.234567 },
+        { ...trade, id: 8, sale_price: 1.27, avg_cost: 0.01 },
+    ], { isPartial: false });
+    const prices = rows.map(row => Array.from(row.innerHTML.matchAll(/<td class="text-end">([^<]*)<\/td>/g),
+        match => match[1]).slice(1, 3));
+    assert.deepEqual(prices, [
+        ["$0.00001", "$0.00006"], ["$0.00006", "$0.00001"],
+        ["$0.0040", "$32.00"], ["Unknown", "Unknown"],
+        ["$0.0101", "$0.0099"], ["$0.0124", "$0.0101"],
+        ["$1.005", "$1.234567"], ["$1.27", "$0.01"],
+    ]);
+});
+
+test("legacy unknown-cost sales never render as zero-cost wins or zero profit", () => {
+    const rows = [];
+    const table = { insertRow: () => { const row = {}; rows.push(row); return row; } };
+    const recap = { querySelectorAll: () => [] };
+    const { renderRealizedTable, renderRealizedRecap, describeRealizedQuality } = valuationHarness([
+        "renderRealizedTable", "renderRealizedRecap", "describeRealizedQuality",
+    ], {
+        document: { getElementById: id => id === "realized-table" ? table : recap },
+        valueClass: () => "neutral", formatSignedCurrency: value => value.toFixed(2),
+        inlineJsString: JSON.stringify, escapeHtml: String,
+    });
+    const disclosure = describeRealizedQuality({ unknown_cost_trade_count: 1, excluded_realized_trade_count: 2 });
+    const sale = { ticker: "OLD", id: 7, shares_sold: 1, sale_price: 32, avg_cost: 0,
+        realized_gain: null, total_return_pct: null };
+    renderRealizedTable([sale, { ...sale, sale_price: 0.004, avg_cost: 0.004, realized_gain: 0 }], disclosure);
+    assert.match(table.innerHTML, /2 trades are excluded.*unknown for 1 past sale/);
+    assert.match(rows[0].innerHTML, /\$32\.00/);
+    assert.equal(rows[0].innerHTML.match(/Unknown/g).length, 2);
+    assert.equal(rows[1].innerHTML.match(/\$0\.0040/g).length, 2);
+    renderRealizedRecap({ year: 2026, years: [2026], summary: {
+        trade_count: 1, tickers: 1, winners: null, losers: null, realized_gain: null,
+    } });
+    assert.equal(recap.innerHTML.match(/Unknown/g).length, 2);
+    assert.doesNotMatch(recap.innerHTML, /0\.00|>0<\/span>/);
+});
+
+test("failed first read leaves holdings unknown and does not load old notes or trend history", async () => {
+    const elements = { "total-value": {}, "holding-count": { textContent: "—" }, "hud-pop-sync-sub": {} };
+    let paints = 0;
+    const { loadPortfolioValue } = loadFunctions(["loadPortfolioValue"], {
+        _portfolioValuePromise: null, _hasLoadedOnce: false,
+        document: { getElementById: id => elements[id] }, console: { error() {} },
+        PortfolioWorkspace: { id: 4, json: async () => { throw new Error("offline"); } },
+        renderPortfolioValueData: () => paints++,
+    });
+    await loadPortfolioValue();
+    assert.equal(paints, 0);
+    assert.equal(elements["total-value"].textContent, "Unavailable");
+    assert.equal(elements["holding-count"].textContent, "—");
+    assert.match(elements["hud-pop-sync-sub"].textContent, /unavailable/);
+});
+
+test("a coverage change retires prior cached and pending narratives without another AI call", async () => {
+    const elements = { "action-plan-content": {}, "briefing-content": {} };
+    const cache = { "ai:day": { health: "Old profit" } };
+    const paints = [];
+    let release, calls = 0;
+    const { retirePortfolioNarratives, loadActionPlan } = loadFunctions([
+        "retirePortfolioNarratives", "loadActionPlan",
+    ], {
+        document: { getElementById: id => elements[id] }, URLSearchParams,
+        narrativeGeneration: 0, _cachedBriefing: cache, _briefingPending: new Set(),
+        _cachedActionPlan: null, _actionPlanLoading: false, _isClaudeApiLive: true,
+        _briefingShowSkeleton() {}, _actionPlanShowSkeleton() {}, isLocalIntelligenceMode: () => false,
+        _renderActionPlan: data => paints.push(data),
+        PortfolioWorkspace: { json: () => { calls++; return new Promise(resolve => { release = resolve; }); } },
+    });
+    const pending = loadActionPlan();
+    retirePortfolioNarratives();
+    release({ headline: "Old sizing" });
+    await pending;
+    assert.deepEqual(paints, []);
+    assert.equal(calls, 1);
+    assert.deepEqual(cache, {});
+    assert.match(elements["action-plan-content"].textContent, /coverage changed/);
+    assert.match(elements["briefing-content"].textContent, /coverage changed/);
 });

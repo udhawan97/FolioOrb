@@ -8,6 +8,7 @@ here touches the network.
 """
 # pylint: disable=protected-access
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -107,6 +108,49 @@ def _stub_market(monkeypatch, *, quotes=None, recs=None, bundles=None):
 
 
 class TestCollectStage:
+    @pytest.mark.parametrize("second", [
+        {"currency": "GBp"}, {"currency": "CAD"}, {"current_price": None},
+        {"current_price": 0}, {"current_price": float("inf")}, {"error": "offline"},
+    ])
+    def test_incomplete_usd_quotes_withhold_all_sizing_until_recovery(self, monkeypatch, second):
+        db = _make_db(("NOW", "ITA"), shares=1)
+        quotes = [_quote("NOW"), {**_quote("ITA", 900), **second}]
+        _stub_market(monkeypatch, quotes=quotes)
+
+        scan = verdict_pipeline.scan_portfolio(db, narrate=False)
+        assert set(scan.signals) == {"NOW", "ITA"}
+        assert not scan.allocation_pct
+        assert scan.state["concentration_band"] == "unavailable"
+        assert scan.exposure == verdict_pipeline.book_exposure(db)
+        assert scan.exposure["allocation_complete"] is False
+        assert scan.exposure["concentration_hhi"] is None
+        for key in ("sector_exposure", "country_exposure", "theme_overlap", "duplicate_flags"):
+            assert scan.exposure[key] == []
+        for sig in [*scan.signals.values(), verdict_pipeline.scan_ticker(db, "NOW")]:
+            assert "allocation_pct" not in sig.get("source_fields", [])
+            assert not sig.get("exposure_context")
+
+        quotes[1] = {**_quote("ITA", 900), "currency": "usd"}
+        recovered = verdict_pipeline.scan_portfolio(db, narrate=False)
+        assert recovered.allocation_pct == {"NOW": 10, "ITA": 90}
+        assert recovered.exposure["allocation_complete"] is True
+        assert recovered.exposure["sector_exposure"]
+        assert scan.state["summary_type"] != recovered.state["summary_type"]
+
+    def test_research_quotes_do_not_block_owned_weights_or_create_concentration(self, monkeypatch):
+        db = _make_db(("NOW", "ITA"), shares=1)
+        _stub_market(monkeypatch, quotes=[_quote("NOW"), {**_quote("ITA", 900), "currency": "GBp"}])
+        db.query(Holding).filter_by(ticker="ITA").one().is_watchlist = True
+        db.commit()
+        assert verdict_pipeline.scan_portfolio(db, narrate=False).allocation_pct == {"NOW": 100}
+        db.query(Holding).filter_by(ticker="NOW").one().is_watchlist = True
+        db.commit()
+        scan = verdict_pipeline.scan_portfolio(db, force_local=True)
+        assert not scan.allocation_pct
+        assert scan.health["concentration_band"] == "unavailable"
+        assert "balanced" not in scan.health["quip"].lower()
+        assert scan.exposure["concentration_hhi"] is None
+
     def test_scores_every_active_holding(self, monkeypatch):
         db = _make_db(("AAA", "BBB"))
         _stub_market(monkeypatch, quotes=[_quote("AAA"), _quote("BBB")])

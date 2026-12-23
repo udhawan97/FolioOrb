@@ -49,6 +49,7 @@ def _valuation(monkeypatch, **overrides):
         "total_return": 1000.0,
         "total_return_pct": 50.0,
         "data_quality": "complete",
+        "cost_coverage": {"missing_cost_tickers": [], "unknown_cost_trade_count": 0},
         "missing_tickers": (),
         "priced_position_count": 2,
         "expected_position_count": 2,

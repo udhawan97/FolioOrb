@@ -223,3 +223,26 @@ def test_publication_is_protected_and_uses_immutable_candidate_without_building(
         "      - name: Refresh latest-main", 1)[0]
     assert "--clobber" not in stable
     assert workflow.count("dist/installer/windows-SOURCE-SHA.txt") == 2
+
+
+def test_windows_installation_checks_exact_staged_candidate_before_publication():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text()
+    job, publish = workflow.split("\n  installed-windows:\n", 1)[1].split("\n  publish:\n", 1)
+    assert "runs-on: windows-latest" in job
+    assert "persist-credentials: false" in job
+    assert "needs.stage-candidate.outputs.artifact_id" in job
+    assert "needs.stage-candidate.outputs.manifest_sha256" in job
+    assert job.index("release_candidate.py verify") < job.index("verify_installed_candidate.ps1")
+    assert "needs.installed-windows.result == 'success'" in publish
+    script = (ROOT / "packaging/windows/verify_installed_candidate.ps1").read_text()
+    assert "github-hosted" in script and "runner.environment" in job
+    assert "review/backups/restore" in script and "safety.verified" in script
+    assert "msedgewebview2.exe" in script and "/VERYSILENT" in script
+    assert script.index("$null = $app.Handle") < script.index("return @{Process=$app")
+    assert "$code = $session.Process.ExitCode" in script
+    assert "$null -eq $code -or $code -ne 0" in script
+    close = script.split("function Close-Candidate", 1)[1].split("\n}", 1)[0]
+    restore = script.split("$queued = Invoke-FixtureApi", 1)[1].split("Start-Process", 1)[0]
+    assert "CloseMainWindow()" in close and "$queued.status -ne 'queued'" in restore
+    for path in (close, restore):
+        assert path.index("WaitForExit(30000)") < path.index("Assert-CleanExit $session")

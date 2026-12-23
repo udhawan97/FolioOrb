@@ -21,6 +21,7 @@ from app.services import (
     portfolio_planning,
     portfolio_records,
     portfolio_review,
+    restore_request,
     review_bundle,
     update_installer,
 )
@@ -58,6 +59,8 @@ class AutomaticBackupIn(BaseModel):
 def _domain_call(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
+    except app_settings.RestoreConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -310,7 +313,7 @@ def list_backups():
     settings = app_settings.load_settings()
     return {
         "items": backup_service.list_backups(),
-        "pending_restore": settings.get("pending_db_restore"),
+        "pending_restore": restore_request.pending_summary(settings.get("pending_db_restore")),
         "last_restore": settings.get("last_db_restore"),
         "protection": backup_service.backup_protection_status(),
     }
