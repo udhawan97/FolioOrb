@@ -41,10 +41,13 @@ def test_market_sale_uses_raw_cached_unit_price_on_both_paths(
     holding.shares, holding.avg_cost = 200_000, 0.0099
     db.commit()
     url = f"/api/portfolio/holdings/{holding.id}"
-    assert stock_service.get_stock_data("ACME")["current_price"] == 0.01
+    cached_quote = stock_service.get_stock_data("ACME")
+    assert cached_quote["current_price"] == 0.01
     with api_client(portfolio_router.router) as client:
-        assert client.put(url, json={"shares": 100_000}).status_code == 200
-        assert client.delete(url).status_code == 200
+        reduction = client.put(url, json={"shares": 100_000})
+        assert reduction.status_code == 200
+        removal = client.delete(url)
+        assert removal.status_code == 200
     db.expire_all()
     trades = db.query(RealizedTrade).all()
     assert len(trades) == 2
@@ -65,8 +68,10 @@ def test_untrusted_raw_quote_cannot_record_sale(
     holding = _holding(db)
     url = f"/api/portfolio/holdings/{holding.id}"
     with api_client(portfolio_router.router) as client:
-        assert client.put(url, json={"shares": 1}).status_code == 409
-        assert client.delete(url).status_code == 409
+        reduction = client.put(url, json={"shares": 1})
+        assert reduction.status_code == 409
+        removal = client.delete(url)
+        assert removal.status_code == 409
     _assert_no_removal_mutation(db, holding.id)
 
 
