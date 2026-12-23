@@ -56,6 +56,8 @@ function Wait-Candidate {
         if (!$version.is_frozen -or $version.version -ne $env:APP_VERSION -or !(Test-Path -LiteralPath $database)) {
             throw 'Unexpected running app version or profile.'
         }
+        # Cache the live process handle so ExitCode remains available after a fast exit.
+        $null = $app.Handle
         return @{Process=$app; Origin=$origin}
     } while ([datetime]::UtcNow -lt $deadline)
     throw 'Expected the installed FolioOrb window, WebView2 process and local API.'
@@ -70,10 +72,16 @@ function Invoke-FixtureApi($session, $path, $method='GET', $body=$null) {
     Invoke-RestMethod @request
 }
 
+function Assert-CleanExit($session) {
+    $code = $session.Process.ExitCode
+    if ($null -eq $code -or $code -ne 0) { throw "Expected a clean FolioOrb exit, got '$code'." }
+}
+
 function Close-Candidate($session) {
     if (!$session.Process.CloseMainWindow() -or !$session.Process.WaitForExit(30000)) {
         throw 'Installed window did not close cleanly.'
     }
+    Assert-CleanExit $session
 }
 
 Install-Candidate
@@ -91,6 +99,7 @@ $books = Invoke-FixtureApi $session 'portfolio/'
 if (($books | Where-Object id -eq $book.id).name -ne 'Later update') { throw 'Reinstall lost data.' }
 $queued = Invoke-FixtureApi $session 'review/backups/restore' POST @{name=$backup.name}
 if ($queued.status -ne 'queued' -or !$session.Process.WaitForExit(30000)) { throw 'Restore did not exit.' }
+Assert-CleanExit $session
 Start-Process -FilePath $exe
 $session = Wait-Candidate
 $books = Invoke-FixtureApi $session 'portfolio/'

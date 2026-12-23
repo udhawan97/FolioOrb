@@ -238,3 +238,11 @@ def test_windows_installation_checks_exact_staged_candidate_before_publication()
     assert "github-hosted" in script and "runner.environment" in job
     assert "review/backups/restore" in script and "safety.verified" in script
     assert "msedgewebview2.exe" in script and "/VERYSILENT" in script
+    assert script.index("$null = $app.Handle") < script.index("return @{Process=$app")
+    assert "$code = $session.Process.ExitCode" in script
+    assert "$null -eq $code -or $code -ne 0" in script
+    close = script.split("function Close-Candidate", 1)[1].split("\n}", 1)[0]
+    restore = script.split("$queued = Invoke-FixtureApi", 1)[1].split("Start-Process", 1)[0]
+    assert "CloseMainWindow()" in close and "$queued.status -ne 'queued'" in restore
+    for path in (close, restore):
+        assert path.index("WaitForExit(30000)") < path.index("Assert-CleanExit $session")

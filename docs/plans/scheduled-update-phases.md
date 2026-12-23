@@ -462,3 +462,17 @@ Track hosted results on the PR and qualification against the publication run.
 On failure, retain the previous release and verified backups. Revert coupled
 source and tests together through review. Never replay a pending restore with
 an older binary or reset a user's profile to back out a source change.
+
+### Windows close during startup · PR 135
+
+On `9848de6`, the Windows installer built in run `51412093064` opened its
+window and created a verified backup. An immediate close left the app running
+after 30 seconds in `51416889716` and `51418565449`. A separate trial on the
+same bytes waited ten seconds before the fixture and completed reinstall and
+restore. Both macOS build attempts lacked a hosted runner. No release was staged.
+
+Keep the immediate close test. Require a successful exit for both window close
+and restore, then verify recovery after restart. Run the desktop exit and
+release candidate tests, both Python suites, Node, Pylint and a fresh Windows
+build. Check the previous installer, upgrade and downgrade on disposable data.
+Repeat acceptance for the exact paired installers before owner approval.
