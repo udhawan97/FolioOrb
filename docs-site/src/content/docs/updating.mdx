@@ -27,9 +27,10 @@ a safety backup, then hands off installation. Eligible macOS bundles can be swap
 automatically; when that handoff is unavailable, the DMG opens for manual installation.
 
 <Aside type="tip" title="A verified backup is required">
-Before an update installs, FolioOrb takes a verified backup of your portfolio database and
-your settings. If that backup can't be made, the update is **paused** rather than risking your
-data. After updating, a quiet confirmation notes your holdings came through intact.
+Before installing an update, FolioOrb backs up your portfolio database and settings.
+If the backup fails, the update **pauses**. The version notice tells you which
+version is running. It does not verify your holdings or backup. Review your
+holdings and check **Backup Vault** after updating.
 </Aside>
 
 Every download is checked against the checksums published with the release before it's
@@ -45,10 +46,20 @@ app to exit and before mounting. Missing or changed bytes stop installation.
 
 Open **Settings → Software Update → Restore previous version…** to roll back to the version you
 were on before. FolioOrb saves a verified snapshot of your current data first.
+
+<Aside type="caution" title="Rolling back from 5.16.1 or earlier">
+Older versions can restore the saved `.env` file when you select **Also restore
+my data from before the update**. This can reactivate an API key you changed or
+removed. Leave the data box unchecked to keep your current data and settings.
+</Aside>
+
+#### Rollback in the 5.17.0 source candidate
+
 Leave both boxes unchecked to keep your current data and settings.
 
-**Restore my data** selects the earlier database. **Restore my saved settings**
-is a separate choice available with an earlier database and a saved settings file.
+**Also restore my data from before the update** selects the earlier database.
+**Also restore my saved settings from before the update** is a separate choice
+available with an earlier database and a saved settings file.
 It replaces the local `.env` file and could reactivate an old Anthropic API key
 on a later launch. Leave it unchecked to keep your current settings, including
 a changed or removed key. Process environment overrides still take precedence.

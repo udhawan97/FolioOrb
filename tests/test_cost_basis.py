@@ -116,6 +116,49 @@ def test_positive_subcent_cost_survives_sale_and_correction(db, client):
     assert sale.avg_cost == 0.004 and sale.realized_gain == 996
 
 
+@pytest.mark.parametrize(
+    "cost,price,gain,corrected_price,corrected_gain",
+    [
+        (0.004, 0.008, "0.00", 0.006, "0.00"),
+        (0.008, 0.004, "0.00", 0.00001, "-0.01"),
+        (0.00001, 0.008, "0.01", 0.00002, "0.00"),
+    ],
+)
+def test_csv_uses_recorded_gain_for_subcent_sale_and_correction(
+    db, client, *, cost, price, gain, corrected_price, corrected_gain
+):
+    db.add_all([
+        Holding(id=1, portfolio_id=1, ticker="TINY", shares=2, avg_cost=cost),
+        _sale("OTHER", 10),
+    ])
+    db.commit()
+    result = client.put(API + "/holdings/1", json={"shares": 1, "sale_price": price})
+    assert result.status_code == 200
+    sale = db.query(RealizedTrade).filter_by(ticker="TINY").one()
+
+    def check_recap(expected_price, expected_gain):
+        assert sale.sale_price == expected_price and sale.avg_cost == cost
+        assert sale.realized_gain == float(expected_gain)
+        annual = client.get(API + "/realized-summary").json()
+        by_ticker = {item["ticker"]: item["realized_gain"] for item in annual["by_ticker"]}
+        assert by_ticker["TINY"] == sale.realized_gain
+        rows = _csv_rows(portfolio_records.build_realized_recap_csv(db, 1, annual["year"]))
+        detail = next(row for row in rows if row["ticker"] == "TINY")
+        assert detail["realized_gain_usd"] == expected_gain
+        assert "rounded independently" in detail["limitations"]
+        assert "Gains use recorded values" in detail["limitations"]
+        assert float(detail["sale_price_usd"]) == expected_price
+        assert float(detail["average_cost_usd"]) == cost
+        total = sum(Decimal(row["realized_gain_usd"]) for row in rows[:-1])
+        assert Decimal(rows[-1]["realized_gain_usd"]) == total
+        assert total == Decimal(str(annual["summary"]["realized_gain"]))
+
+    check_recap(price, gain)
+    result = client.patch(f"{API}/trades/{sale.id}", json={"sale_price": corrected_price})
+    assert result.status_code == 200
+    check_recap(corrected_price, corrected_gain)
+
+
 def test_legacy_sale_suppresses_only_affected_results_until_corrected(db, client):
     unknown = _sale("LOSS", 0)
     db.add_all([

@@ -202,12 +202,25 @@ def test_desktop_backup_export_stages_verified_private_copy(
         assert destination.read_bytes() == original
 
 
-@pytest.mark.parametrize("alias", [
-    "source", "live", "symlink", "hardlink", "-wal", "-shm", "-journal",
-    ".restore-in-progress", "wal_alias", "source_alias",
+def _save_native_export(kind, source, window, monkeypatch):
+    bridge = desktop_main._NativeBridge()
+    if kind == "backup":
+        return bridge.export_backup(source.name)
+    if kind == "text":
+        return bridge.save_file("holdings.csv", "ticker,shares\nSYN,2\n")
+    _install_bundle_bridge_fakes(monkeypatch, window, lambda *_args: b"PK\x03\x04records")
+    return bridge.export_review_bundle(1, "month")
+
+
+@pytest.mark.parametrize("kind,alias", [
+    ("backup", "source"), ("backup", "source_alias"),
+] + [
+    (kind, alias) for kind in ("backup", "text", "zip")
+    for alias in ("live", "symlink", "hardlink", "-wal", "-shm", "-journal",
+                  ".restore-in-progress", "wal_alias")
 ])
-def test_desktop_backup_export_respects_database_and_sidecars(
-    backup_export, tmp_path, alias,  # pylint: disable=redefined-outer-name
+def test_desktop_export_respects_database_and_sidecars(
+    backup_export, tmp_path, monkeypatch, kind, alias,  # pylint: disable=redefined-outer-name
 ):
     live, source, window = backup_export
     destination = tmp_path / "alias.db"
@@ -232,9 +245,34 @@ def test_desktop_backup_export_respects_database_and_sidecars(
 
     window.create_file_dialog = lambda *args, **kwargs: str(destination)
     before = destination.read_bytes() if destination.exists() else None
-    result = desktop_main._NativeBridge().export_backup(source.name)
-    assert result["saved"] is False
+    monkeypatch.setattr(
+        desktop_main.tempfile, "mkstemp",
+        lambda **_kwargs: pytest.fail("A protected destination must be refused before staging"),
+    )
+    result = _save_native_export(kind, source, window, monkeypatch)
     assert (destination.read_bytes() if destination.exists() else None) == before
+    assert result == {"saved": False, "path": None, "error": "ValueError"}
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+@pytest.mark.parametrize("kind", ["backup", "text", "zip"])
+def test_desktop_export_rechecks_destination_after_staging(
+    backup_export, tmp_path, monkeypatch, kind,  # pylint: disable=redefined-outer-name
+):
+    live, source, window = backup_export
+    destination = tmp_path / "chosen.db"
+    window.create_file_dialog = lambda *args, **kwargs: str(destination)
+    fsync = os.fsync
+
+    def link_after_flush(fd):
+        fsync(fd)
+        if not destination.exists():
+            os.link(live, destination)
+
+    monkeypatch.setattr(desktop_main.os, "fsync", link_after_flush)
+    result = _save_native_export(kind, source, window, monkeypatch)
+    assert result == {"saved": False, "path": None, "error": "ValueError"}
+    assert destination.samefile(live)
     assert not list(tmp_path.glob(".*.tmp"))
 
 

@@ -35,7 +35,8 @@ MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MIN_RECAP_YEAR = 1900
 RECAP_LIMITATION = (
     "Average-cost recap only; not a tax form. Excludes non-USD or ambiguous sales, "
-    "lots, fees, holding periods, wash sales, and tax classification."
+    "lots, fees, holding periods, wash sales, and tax classification. "
+    "Proceeds and basis are rounded independently. Gains use recorded values."
 )
 UNKNOWN_COST_LIMITATION = (
     "Missing average cost. Basis and profit are unknown until a positive cost is recorded. "
@@ -88,6 +89,11 @@ def _decimal_value(value, places: int) -> Decimal:
     return number.quantize(quantizer, rounding=ROUND_HALF_UP)
 
 
+def _unit_price(value: Decimal) -> Decimal:
+    rounded = _decimal_value(value, 4)
+    return value if value > 0 and not rounded else rounded
+
+
 def build_realized_recap_csv(
     db: Session,
     portfolio_id: int,
@@ -123,12 +129,13 @@ def build_realized_recap_csv(
     missing_cost = False
     for trade in selected:
         shares = _stored_decimal(trade.shares_sold)
-        proceeds = _money(shares * _stored_decimal(trade.sale_price))
+        price = _stored_decimal(trade.sale_price)
+        proceeds = _money(shares * price)
         total_proceeds += proceeds
         cost = _stored_decimal(trade.avg_cost)
         if cost > 0:
             basis = _money(shares * cost)
-            gain = proceeds - basis
+            gain = _money(trade.realized_gain)
             total_basis += basis
             total_gain += gain
         else:
@@ -142,8 +149,8 @@ def build_realized_recap_csv(
             "sale_date_utc": trade.created_at.date().isoformat(),
             "ticker": trade.ticker,
             "shares_sold": _decimal_value(trade.shares_sold, 8),
-            "sale_price_usd": _decimal_value(trade.sale_price, 4),
-            "average_cost_usd": (_decimal_value(cost, 4) or cost) if cost > 0 else None,
+            "sale_price_usd": _unit_price(price),
+            "average_cost_usd": _unit_price(cost) if cost > 0 else None,
             "proceeds_usd": proceeds,
             "average_cost_basis_usd": basis,
             "realized_gain_usd": gain,
