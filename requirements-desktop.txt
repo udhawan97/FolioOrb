@@ -1,5 +1,5 @@
 # Direct desktop packaging requirements. Release jobs install the generated,
 # hash-checked platform locks instead; refresh both after changing either input:
 #   scripts/lock_desktop_dependencies.sh
-pyinstaller>=6.11,<7
+pyinstaller>=6.22.3,<7
 pywebview>=5.3,<6
